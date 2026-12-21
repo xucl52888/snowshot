@@ -1,0 +1,203 @@
+//! Screen capture (GDI BitBlt), clipboard (CF_DIB) and PNG export helpers.
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::thread::sleep;
+use std::time::Duration;
+
+use tiny_skia::Pixmap;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::*;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Ole::CF_DIB;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Virtual screen bounds in physical pixels (the process must be DPI aware).
+pub fn virtual_screen() -> Screen {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        Screen { x, y, w, h }
+    }
+}
+
+/// Capture a screen rectangle into an opaque RGBA buffer (top-down).
+pub fn capture_screen(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
+    if w <= 0 || h <= 0 {
+        return Err("invalid capture size".into());
+    }
+    unsafe {
+        let screen_dc = GetDC(null_mut());
+        if screen_dc.is_null() {
+            return Err("GetDC failed".into());
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(null_mut(), screen_dc);
+            return Err("CreateCompatibleDC failed".into());
+        }
+        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        if bmp.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            return Err("CreateCompatibleBitmap failed".into());
+        }
+        let old = SelectObject(mem_dc, bmp as HGDIOBJ);
+
+        let blt = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY | CAPTUREBLT);
+        // GetDIBits requires the bitmap to be deselected from any DC.
+        SelectObject(mem_dc, old);
+        DeleteDC(mem_dc);
+        ReleaseDC(null_mut(), screen_dc);
+
+        if blt == 0 {
+            DeleteObject(bmp as HGDIOBJ);
+            return Err("BitBlt failed".into());
+        }
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        let hdc_screen = GetDC(null_mut());
+        let lines = GetDIBits(
+            hdc_screen,
+            bmp,
+            0,
+            h as u32,
+            bgra.as_mut_ptr() as *mut c_void,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(null_mut(), hdc_screen);
+        DeleteObject(bmp as HGDIOBJ);
+
+        if lines == 0 {
+            return Err("GetDIBits failed".into());
+        }
+
+        // BGRA (GDI leaves alpha undefined) → opaque RGBA.
+        let mut rgba = vec![0u8; bgra.len()];
+        for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        }
+        Ok(rgba)
+    }
+}
+
+/// Put an opaque RGBA image on the Windows clipboard as CF_DIB (32bpp, bottom-up).
+pub fn copy_rgba_to_clipboard(w: i32, h: i32, rgba: &[u8]) -> bool {
+    if w <= 0 || h <= 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+        return false;
+    }
+    unsafe {
+        let mut opened = false;
+        for _ in 0..15 {
+            if OpenClipboard(null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            return false;
+        }
+        let _ = EmptyClipboard();
+
+        let pixel_bytes = (w as usize) * (h as usize) * 4;
+        let total = std::mem::size_of::<BITMAPINFOHEADER>() + pixel_bytes;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return false;
+        }
+
+        let mut hdr: BITMAPINFOHEADER = std::mem::zeroed();
+        hdr.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        hdr.biWidth = w;
+        hdr.biHeight = h; // bottom-up, as most clipboard consumers expect
+        hdr.biPlanes = 1;
+        hdr.biBitCount = 32;
+        hdr.biCompression = BI_RGB;
+        hdr.biSizeImage = pixel_bytes as u32;
+        std::ptr::write_unaligned(ptr as *mut BITMAPINFOHEADER, hdr);
+
+        let dst = (ptr as *mut u8).add(std::mem::size_of::<BITMAPINFOHEADER>());
+        let w_us = w as usize;
+        for row in 0..(h as usize) {
+            let src_row = &rgba[row * w_us * 4..(row + 1) * w_us * 4];
+            // DIB rows are stored bottom-up.
+            let dst_row = dst.add((h as usize - 1 - row) * w_us * 4);
+            for col in 0..w_us {
+                let s = &src_row[col * 4..col * 4 + 4];
+                *dst_row.add(col * 4) = s[2];
+                *dst_row.add(col * 4 + 1) = s[1];
+                *dst_row.add(col * 4 + 2) = s[0];
+                *dst_row.add(col * 4 + 3) = 255;
+            }
+        }
+
+        GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_DIB as u32, hmem).is_null();
+        if !ok {
+            GlobalFree(hmem);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// `Shot_20261221_215501.png` from local wall-clock time.
+pub fn timestamp_name() -> String {
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        format!(
+            "Shot_{:04}{:02}{:02}_{:02}{:02}{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+}
+
+/// Write `pixmap` as PNG into `dir` with a timestamped, collision-free name.
+pub fn save_png(pixmap: &Pixmap, dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
+    let stem = timestamp_name();
+    let mut path = dir.join(format!("{stem}.png"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{stem}_{n}.png"));
+        n += 1;
+    }
+    pixmap
+        .save_png(&path)
+        .map_err(|e| format!("保存 PNG 失败: {e}"))?;
+    Ok(path)
+}
