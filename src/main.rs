@@ -1,22 +1,28 @@
 //! RustShot — a tiny native screenshot tool (Windows, Rust, no WebView).
 //!
 //! Architecture:
-//!   main.rs     controller window (hidden): single instance, tray, global hotkey
+//!   main.rs     controller (hidden window): tray, global hotkey, CLI dispatch
+//!   cli.rs      command-line parsing, exit codes, process-wide run options
 //!   overlay.rs  full-screen overlay session (selection, annotations, toolbar)
+//!   pin.rs      pinned image windows (贴图): drag / zoom / copy / save-as
+//!   history.rs  recent captures index + tray submenu source
 //!   render.rs   tiny-skia drawing: annotations, mask, chrome, toolbar icons
 //!   capture.rs  GDI BitBlt capture, CF_DIB clipboard, PNG saving
 //!   text.rs     GDI glyph rasterisation (CJK + IME friendly, cached)
-//!   model.rs    annotation shapes + undo/redo store
+//!   model.rs    annotation shapes + snapshot undo/redo store
 //!   geom.rs     pure rectangle / handle geometry
 //!   config.rs   %APPDATA%\RustShot\config.json
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod cli;
 mod config;
 mod geom;
+mod history;
 mod model;
 mod overlay;
+mod pin;
 mod render;
 mod text;
 
@@ -24,10 +30,13 @@ use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::zeroed;
+use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -35,13 +44,17 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use config::Config;
 
 pub static CONFIG: OnceLock<Config> = OnceLock::new();
+static RUN: OnceLock<cli::RunOptions> = OnceLock::new();
+/// Exit code waiting to be delivered once all pin windows are closed; -1 = none.
+static CLI_PENDING: AtomicI32 = AtomicI32::new(-1);
 
 const CTRL_CLASS: &str = "RustShotController";
 const CTRL_TITLE: &str = "RustShot";
@@ -53,6 +66,9 @@ const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
 const MENU_CAPTURE: usize = 1;
 const MENU_EXIT: usize = 2;
+const MENU_HISTORY_DIR: usize = 3;
+const MENU_HISTORY_BASE: usize = 100;
+const HISTORY_MENU_MAX: usize = 12;
 
 thread_local! {
     static CTRL_HWND: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -66,6 +82,32 @@ fn wide(s: &str) -> Vec<u16> {
 fn ctrl_class_name() -> &'static [u16] {
     static NAME: OnceLock<Vec<u16>> = OnceLock::new();
     NAME.get_or_init(|| wide(CTRL_CLASS)).as_slice()
+}
+
+/// Process-wide run options (tray defaults when unset).
+pub fn run_opts() -> cli::RunOptions {
+    RUN.get().cloned().unwrap_or_default()
+}
+
+/// Called when a CLI capture finished with `code`. If pin windows are still
+/// open the quit is deferred until the last pin closes.
+pub fn cli_finished(code: i32) {
+    CLI_PENDING.store(code, Ordering::SeqCst);
+    cli_try_quit();
+}
+
+/// Quit the message loop with the pending exit code once no pin is on screen.
+pub fn cli_try_quit() {
+    if !run_opts().cli {
+        return;
+    }
+    let code = CLI_PENDING.load(Ordering::SeqCst);
+    if code < 0 || pin::count() > 0 {
+        return;
+    }
+    unsafe {
+        PostQuitMessage(code);
+    }
 }
 
 /// Append a line to `%APPDATA%\RustShot\rustshot.log`. Never panics.
@@ -91,20 +133,182 @@ fn show_error(msg: &str) {
     }
 }
 
+/// Report an error to the log and to whichever UI is appropriate: stderr in
+/// CLI mode (never a blocking message box for host processes), MessageBox in tray mode.
+fn report_error(msg: &str) {
+    log(&format!("error: {msg}"));
+    if run_opts().cli {
+        eprintln!("rustshot: {msg}");
+    } else {
+        show_error(msg);
+    }
+}
+
 fn main() {
     unsafe {
         // Per-monitor-v2 DPI awareness so all coordinates are physical pixels.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        std::process::exit(run_cli(&args));
+    }
+    run_tray();
+}
+
+// ---------------------------------------------------------------------------
+// CLI mode
+// ---------------------------------------------------------------------------
+
+fn run_cli(args: &[String]) -> i32 {
+    unsafe {
+        // Release builds are GUI-subsystem; attach to the parent console so
+        // --help and error messages are visible when launched from cmd/PowerShell.
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+    let opts = match cli::parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("rustshot: {e}\n\n{}", cli::usage());
+            return cli::EXIT_USAGE;
+        }
+    };
+    if opts.help {
+        println!("{}", cli::usage());
+        return cli::EXIT_OK;
+    }
+    if opts.version {
+        println!("rustshot {}", env!("CARGO_PKG_VERSION"));
+        return cli::EXIT_OK;
+    }
+
     let cfg = config::load();
     let _ = CONFIG.set(cfg.clone());
+    let _ = RUN.set(cli::RunOptions::from(&opts));
     log(&format!(
-        "startup version {} hotkey={} copy={} save={}",
+        "cli start version {} mode={:?} output={:?} copy={:?} save={:?} pin={}",
+        env!("CARGO_PKG_VERSION"),
+        opts.mode,
+        opts.output,
+        opts.copy,
+        opts.save,
+        opts.pin
+    ));
+
+    match opts.mode {
+        cli::Mode::Fullscreen | cli::Mode::Primary => {
+            let scr = if opts.mode == cli::Mode::Primary {
+                capture::primary_screen()
+            } else {
+                capture::virtual_screen()
+            };
+            let code = capture_once(scr, &cfg, &opts);
+            cli_finished(code);
+            if pin::count() > 0 {
+                run_message_loop()
+            } else {
+                code
+            }
+        }
+        cli::Mode::Region => {
+            if !trigger_capture() {
+                return cli::EXIT_FAILED;
+            }
+            // The overlay closes via cli_finished(), which posts WM_QUIT with the code.
+            run_message_loop()
+        }
+    }
+}
+
+/// Non-interactive capture for `--fullscreen` / `--primary`.
+fn capture_once(scr: capture::Screen, cfg: &Config, opts: &cli::CliOptions) -> i32 {
+    let rgba = match capture::capture_screen(scr.x, scr.y, scr.w, scr.h) {
+        Ok(v) => v,
+        Err(e) => {
+            report_error(&format!("抓屏失败: {e}"));
+            return cli::EXIT_FAILED;
+        }
+    };
+    let Some(pix) = render::pixmap_from_rgba(&rgba, scr.w as u32, scr.h as u32) else {
+        report_error("抓屏数据无效");
+        return cli::EXIT_FAILED;
+    };
+    let (w, h) = (pix.width() as i32, pix.height() as i32);
+    let mut ok = true;
+
+    if opts.copy.unwrap_or(cfg.copy_to_clipboard) {
+        if capture::copy_rgba_to_clipboard(w, h, pix.data()) {
+            log(&format!("clipboard ok {}x{}", w, h));
+        } else {
+            report_error("写入剪贴板失败");
+            ok = false;
+        }
+    }
+
+    if let Some(path) = opts.output.as_ref() {
+        match capture::save_png_to(&pix, path) {
+            Ok(()) => log(&format!("saved {}", path.display())),
+            Err(e) => {
+                report_error(&e);
+                ok = false;
+            }
+        }
+    } else if opts.save.unwrap_or(cfg.save_to_file) {
+        match capture::save_png(&pix, &cfg.resolve_save_dir()) {
+            Ok(path) => log(&format!("saved {}", path.display())),
+            Err(e) => {
+                report_error(&e);
+                ok = false;
+            }
+        }
+    }
+
+    if opts.pin {
+        pin::open(pix, scr.x + 40, scr.y + 40);
+    }
+
+    log(&format!("capture done {}x{} ok={}", w, h, ok));
+    if ok {
+        cli::EXIT_OK
+    } else {
+        cli::EXIT_FAILED
+    }
+}
+
+/// Dispatch messages until WM_QUIT; returns the quit code passed to PostQuitMessage.
+fn run_message_loop() -> i32 {
+    unsafe {
+        let mut msg: MSG = zeroed();
+        loop {
+            let r = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if r == 0 {
+                return msg.wParam as i32;
+            }
+            if r < 0 {
+                return cli::EXIT_FAILED;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tray mode (resident controller)
+// ---------------------------------------------------------------------------
+
+fn run_tray() {
+    let cfg = config::load();
+    let _ = CONFIG.set(cfg.clone());
+    let _ = RUN.set(cli::RunOptions::default());
+    log(&format!(
+        "startup version {} hotkey={} copy={} save={} history_limit={}",
         env!("CARGO_PKG_VERSION"),
         cfg.hotkey,
         cfg.copy_to_clipboard,
-        cfg.save_to_file
+        cfg.save_to_file,
+        cfg.history_limit
     ));
 
     // ---- Single instance: a second launch asks the running one to capture ----
@@ -233,29 +437,54 @@ fn tray_remove() {
     }
 }
 
-fn trigger_capture() {
+fn trigger_capture() -> bool {
     if overlay::is_open() {
         log("trigger ignored: overlay already open");
-        return;
+        return false;
     }
     let scr = capture::virtual_screen();
     match capture::capture_screen(scr.x, scr.y, scr.w, scr.h) {
         Ok(rgba) => match render::pixmap_from_rgba(&rgba, scr.w as u32, scr.h as u32) {
-            Some(pix) => {
-                if let Err(e) = overlay::open(pix, scr.x, scr.y) {
-                    log(&format!("overlay open failed: {e}"));
-                    show_error(&e);
+            Some(pix) => match overlay::open(pix, scr.x, scr.y) {
+                Ok(()) => true,
+                Err(e) => {
+                    report_error(&e);
+                    false
                 }
-            }
+            },
             None => {
-                log("pixmap_from_rgba failed");
-                show_error("抓屏数据无效");
+                report_error("抓屏数据无效");
+                false
             }
         },
         Err(e) => {
-            log(&format!("capture failed: {e}"));
-            show_error(&format!("抓屏失败: {e}"));
+            report_error(&format!("抓屏失败: {e}"));
+            false
         }
+    }
+}
+
+fn open_history_folder() {
+    let dir = history::history_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let op = wide("open");
+    let target = wide(&dir.to_string_lossy());
+    unsafe {
+        ShellExecuteW(null_mut(), op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+fn copy_history_to_clipboard(path: &str) {
+    match tiny_skia::Pixmap::load_png(Path::new(path)) {
+        Ok(pix) => {
+            let ok = capture::copy_rgba_to_clipboard(
+                pix.width() as i32,
+                pix.height() as i32,
+                pix.data(),
+            );
+            log(&format!("history copy {} -> {}", path, ok));
+        }
+        Err(e) => log(&format!("history load failed {}: {e}", path)),
     }
 }
 
@@ -272,6 +501,34 @@ fn show_tray_menu(hwnd: HWND) {
         let item_capture = wide(&format!("截图  ({hotkey})"));
         let item_exit = wide("退出");
         AppendMenuW(hmenu, MF_STRING, MENU_CAPTURE, item_capture.as_ptr());
+
+        // ---- Recent captures submenu ----
+        let entries = history::list();
+        let existing: Vec<&history::HistoryEntry> = entries
+            .iter()
+            .filter(|e| Path::new(&e.path).exists())
+            .take(HISTORY_MENU_MAX)
+            .collect();
+        let sub = CreatePopupMenu();
+        if sub.is_null() {
+            return;
+        }
+        if existing.is_empty() {
+            let empty = wide("暂无记录");
+            AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, empty.as_ptr());
+        } else {
+            for (i, e) in existing.iter().enumerate() {
+                let label = wide(&format!("{}   {}×{}", e.time, e.w, e.h));
+                AppendMenuW(sub, MF_STRING, MENU_HISTORY_BASE + i, label.as_ptr());
+            }
+            AppendMenuW(sub, MF_SEPARATOR, 0, null());
+            let open = wide("打开历史文件夹");
+            AppendMenuW(sub, MF_STRING, MENU_HISTORY_DIR, open.as_ptr());
+        }
+        let hist_label = wide("最近截图（点击复制到剪贴板）");
+        AppendMenuW(hmenu, MF_POPUP, sub as usize, hist_label.as_ptr());
+
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(hmenu, MF_STRING, MENU_EXIT, item_exit.as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -291,6 +548,12 @@ fn show_tray_menu(hwnd: HWND) {
             trigger_capture();
         } else if cmd == MENU_EXIT {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        } else if cmd == MENU_HISTORY_DIR {
+            open_history_folder();
+        } else if cmd >= MENU_HISTORY_BASE && cmd < MENU_HISTORY_BASE + HISTORY_MENU_MAX {
+            if let Some(e) = existing.get(cmd - MENU_HISTORY_BASE) {
+                copy_history_to_clipboard(&e.path);
+            }
         }
     }
 }
@@ -322,6 +585,7 @@ unsafe extern "system" fn ctrl_wndproc(
             0
         }
         WM_CLOSE => {
+            pin::close_all();
             tray_remove();
             UnregisterHotKey(hwnd, HOTKEY_ID);
             DestroyWindow(hwnd);

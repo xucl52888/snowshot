@@ -1,0 +1,249 @@
+//! Command-line options (pure parsing, unit-testable) and the process-wide
+//! run options shared with the overlay / pin modules.
+
+use std::path::PathBuf;
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_USAGE: i32 = 1;
+pub const EXIT_CANCELLED: i32 = 2;
+pub const EXIT_FAILED: i32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Interactive box selection over the frozen desktop.
+    Region,
+    /// Non-interactive capture of the whole virtual desktop (all monitors).
+    Fullscreen,
+    /// Non-interactive capture of the primary monitor.
+    Primary,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CliOptions {
+    pub mode: Mode,
+    pub output: Option<PathBuf>,
+    pub copy: Option<bool>,
+    pub save: Option<bool>,
+    pub pin: bool,
+    pub help: bool,
+    pub version: bool,
+}
+
+impl Default for CliOptions {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Region,
+            output: None,
+            copy: None,
+            save: None,
+            pin: false,
+            help: false,
+            version: false,
+        }
+    }
+}
+
+/// Process-wide options derived from the command line. The default (all `None`,
+/// `cli = false`) is tray mode: everything follows `config.json`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunOptions {
+    pub cli: bool,
+    pub output: Option<PathBuf>,
+    pub copy: Option<bool>,
+    pub save: Option<bool>,
+    pub pin: bool,
+}
+
+impl From<&CliOptions> for RunOptions {
+    fn from(o: &CliOptions) -> Self {
+        Self {
+            cli: true,
+            output: o.output.clone(),
+            copy: o.copy,
+            save: o.save,
+            pin: o.pin,
+        }
+    }
+}
+
+pub fn usage() -> &'static str {
+    "RustShot - 原生 Rust 截图工具
+
+用法:
+  rustshot.exe                         常驻托盘，按热键（默认 F1）截图
+  rustshot.exe [选项]                  命令行模式（不进入托盘，不占用单实例互斥体）
+
+选项:
+  -o, --output <PATH>     把结果 PNG 写到指定路径（覆盖已有文件；不写入默认目录和历史）
+      --copy[=BOOL]       完成后写入剪贴板（省略 BOOL 等于 true；默认取 config.json）
+      --no-copy           完成后不写剪贴板
+      --save / --no-save  是否保存到默认截图目录（默认取 config.json）；指定 --output 时忽略
+      --fullscreen        不弹覆盖层，直接截取整个虚拟桌面（所有显示器）
+      --primary           不弹覆盖层，直接截取主显示器
+      --region            交互框选（默认）
+      --mode <MODE>       region | fullscreen | primary
+      --pin               完成后把图片贴到屏幕上；关闭贴图后进程才退出
+  -h, --help              显示本帮助
+  -V, --version           显示版本号
+
+退出码:
+  0  成功
+  1  命令行参数错误
+  2  用户取消（Esc / 右键 / ✕）
+  3  抓屏、导出或写入失败
+
+示例:
+  rustshot.exe --fullscreen --output \"C:\\temp\\shot.png\" --copy=false
+  rustshot.exe --region --output shot.png --no-copy
+  rustshot.exe --fullscreen --pin
+"
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_mode(s: &str) -> Option<Mode> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "region" => Some(Mode::Region),
+        "fullscreen" | "full" | "all" => Some(Mode::Fullscreen),
+        "primary" | "main" => Some(Mode::Primary),
+        _ => None,
+    }
+}
+
+fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    match args.get(*i) {
+        Some(v) if !v.is_empty() => Ok(v.clone()),
+        _ => Err(format!("{flag} 需要一个参数")),
+    }
+}
+
+/// Parse CLI arguments (without argv[0]). Empty slice is not an error here;
+/// the caller decides whether no arguments means tray mode.
+pub fn parse(args: &[String]) -> Result<CliOptions, String> {
+    let mut o = CliOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => o.help = true,
+            "-V" | "--version" => o.version = true,
+            "-o" | "--output" => {
+                let v = take_value(args, &mut i, "--output")?;
+                o.output = Some(PathBuf::from(v));
+            }
+            "--copy" => o.copy = Some(true),
+            "--no-copy" => o.copy = Some(false),
+            "--save" => o.save = Some(true),
+            "--no-save" => o.save = Some(false),
+            "--fullscreen" => o.mode = Mode::Fullscreen,
+            "--primary" => o.mode = Mode::Primary,
+            "--region" => o.mode = Mode::Region,
+            "--pin" => o.pin = true,
+            "--mode" => {
+                let v = take_value(args, &mut i, "--mode")?;
+                o.mode = parse_mode(&v).ok_or_else(|| format!("无效的模式: {v}（可选 region / fullscreen / primary）"))?;
+            }
+            _ => {
+                if let Some(v) = a.strip_prefix("--output=") {
+                    if v.is_empty() {
+                        return Err("--output 需要一个非空路径".into());
+                    }
+                    o.output = Some(PathBuf::from(v));
+                } else if let Some(v) = a.strip_prefix("--mode=") {
+                    o.mode = parse_mode(v)
+                        .ok_or_else(|| format!("无效的模式: {v}（可选 region / fullscreen / primary）"))?;
+                } else if let Some(v) = a.strip_prefix("--copy=") {
+                    o.copy = Some(parse_bool(v).ok_or_else(|| format!("无效的布尔值: {v}"))?);
+                } else if let Some(v) = a.strip_prefix("--save=") {
+                    o.save = Some(parse_bool(v).ok_or_else(|| format!("无效的布尔值: {v}"))?);
+                } else {
+                    return Err(format!("未知参数: {a}"));
+                }
+            }
+        }
+        i += 1;
+    }
+    // Reject the same output path being given twice with different meanings is
+    // unnecessary; last one wins, which is what the loop above already does.
+    Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(args: &[&str]) -> Result<CliOptions, String> {
+        let v: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        parse(&v)
+    }
+
+    #[test]
+    fn empty_args_is_default() {
+        let o = p(&[]).unwrap();
+        assert_eq!(o, CliOptions::default());
+        assert_eq!(o.mode, Mode::Region);
+        assert!(!o.pin);
+        assert!(o.output.is_none());
+        let run = RunOptions::from(&o);
+        assert!(run.cli);
+        assert_eq!(run, RunOptions { cli: true, output: None, copy: None, save: None, pin: false });
+    }
+
+    #[test]
+    fn lightbox_style_invocation() {
+        let o = p(&["--output", "C:\\out\\shot.png", "--no-copy"]).unwrap();
+        assert_eq!(o.output, Some(PathBuf::from("C:\\out\\shot.png")));
+        assert_eq!(o.copy, Some(false));
+        assert_eq!(o.mode, Mode::Region);
+    }
+
+    #[test]
+    fn fullscreen_with_equals_and_copy_flag() {
+        let o = p(&["--fullscreen", "--output=D:\\a b\\x.png", "--copy=false", "--pin"]).unwrap();
+        assert_eq!(o.mode, Mode::Fullscreen);
+        assert_eq!(o.output, Some(PathBuf::from("D:\\a b\\x.png")));
+        assert_eq!(o.copy, Some(false));
+        assert!(o.pin);
+    }
+
+    #[test]
+    fn short_output_and_save_flags() {
+        let o = p(&["-o", "x.png", "--no-save", "--copy"]).unwrap();
+        assert_eq!(o.output, Some(PathBuf::from("x.png")));
+        assert_eq!(o.save, Some(false));
+        assert_eq!(o.copy, Some(true));
+    }
+
+    #[test]
+    fn mode_forms() {
+        assert_eq!(p(&["--mode=primary"]).unwrap().mode, Mode::Primary);
+        assert_eq!(p(&["--mode", "fullscreen"]).unwrap().mode, Mode::Fullscreen);
+        assert_eq!(p(&["--primary", "--region"]).unwrap().mode, Mode::Region);
+        assert!(p(&["--mode=zoom"]).is_err());
+        assert!(p(&["--mode"]).is_err());
+    }
+
+    #[test]
+    fn errors_are_reported() {
+        assert!(p(&["--bogus"]).is_err());
+        assert!(p(&["--output"]).is_err());
+        assert!(p(&["--output="]).is_err());
+        assert!(p(&["--copy=maybe"]).is_err());
+        assert!(p(&["--save=2"]).is_ok() == false);
+    }
+
+    #[test]
+    fn help_and_version() {
+        assert!(p(&["--help"]).unwrap().help);
+        assert!(p(&["-V"]).unwrap().version);
+        assert!(usage().contains("--output"));
+        assert!(usage().contains("退出码"));
+    }
+}

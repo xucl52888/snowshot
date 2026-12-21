@@ -34,6 +34,15 @@ pub fn virtual_screen() -> Screen {
     }
 }
 
+/// Primary monitor bounds in physical pixels.
+pub fn primary_screen() -> Screen {
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYSCREEN).max(1);
+        Screen { x: 0, y: 0, w, h }
+    }
+}
+
 /// Capture a screen rectangle into an opaque RGBA buffer (top-down).
 pub fn capture_screen(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String> {
     if w <= 0 || h <= 0 {
@@ -184,6 +193,30 @@ pub fn timestamp_name() -> String {
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
         )
     }
+}
+
+/// `12-21 22:31` from local wall-clock time (for history / menu labels).
+pub fn short_clock() -> String {
+    unsafe {
+        let mut st: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        format!(
+            "{:02}-{:02} {:02}:{:02}",
+            st.wMonth, st.wDay, st.wHour, st.wMinute
+        )
+    }
+}
+
+/// Write `pixmap` to an exact path, creating parent directories as needed.
+pub fn save_png_to(pixmap: &Pixmap, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+    }
+    pixmap
+        .save_png(path)
+        .map_err(|e| format!("保存 PNG 失败: {e}"))
 }
 
 /// Write `pixmap` as PNG into `dir` with a timestamped, collision-free name.

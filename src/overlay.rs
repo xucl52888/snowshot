@@ -1,9 +1,10 @@
 //! Full-screen capture overlay: frozen desktop + dim mask, box selection,
-//! annotation editing, toolbar, inline text editor and final export.
+//! annotation editing, toolbar, width panel, inline text editor and export.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::zeroed;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
@@ -18,9 +19,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::capture;
 use crate::config::Config;
 use crate::geom::{hit_handle, move_rect_clamped, resize_rect, Handle, IRect};
-use crate::model::{Shape, ShapeStore, Tool, PALETTE, DEFAULT_STROKE_WIDTH};
-use crate::render::{self, BtnAction, Toolbar};
+use crate::model::{
+    next_number, Shape, ShapeKind, ShapeStore, Tool, DEFAULT_STROKE_WIDTH, PALETTE, STROKE_WIDTHS,
+};
+use crate::render::{self, BtnAction, Panel, Toolbar};
 use crate::text;
+use crate::{history, pin};
 
 const OVERLAY_CLASS: &str = "RustShotOverlay";
 const OVERLAY_TITLE: &str = "RustShot Overlay";
@@ -48,10 +52,22 @@ enum Stage {
 }
 
 enum Drag {
-    NewSel { start: (i32, i32) },
-    MoveSel { orig: IRect, start: (i32, i32) },
-    ResizeSel { orig: IRect, start: (i32, i32), handle: Handle },
+    NewSel {
+        start: (i32, i32),
+    },
+    MoveSel {
+        orig: IRect,
+        start: (i32, i32),
+        shapes: Vec<Shape>,
+    },
+    ResizeSel {
+        orig: IRect,
+        start: (i32, i32),
+        handle: Handle,
+        shapes: Vec<Shape>,
+    },
     Shape,
+    Erase,
 }
 
 struct TextEdit {
@@ -65,6 +81,9 @@ struct Session {
     hwnd: HWND,
     sw: i32,
     sh: i32,
+    /// Virtual-screen origin of the captured image.
+    ox: i32,
+    oy: i32,
     base: Pixmap,
     frame: Pixmap,
     present: Vec<u8>,
@@ -75,12 +94,18 @@ struct Session {
     stroke: f32,
     store: ShapeStore,
     current: Option<Shape>,
+    /// Preview shapes while the selection itself is being moved/resized.
+    live_shapes: Option<Vec<Shape>>,
     drag: Option<Drag>,
     hover_btn: Option<usize>,
+    size_open: bool,
+    panel: Option<Panel>,
+    hover_panel: Option<usize>,
     toolbar: Option<Toolbar>,
     edit: Option<TextEdit>,
     last_down: Option<(i32, i32, Instant)>,
     want_close: bool,
+    success: bool,
     errors: Vec<String>,
 }
 
@@ -144,6 +169,8 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         hwnd,
         sw,
         sh,
+        ox,
+        oy,
         base,
         frame,
         present: Vec::new(),
@@ -154,26 +181,23 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         stroke: DEFAULT_STROKE_WIDTH,
         store: ShapeStore::new(),
         current: None,
+        live_shapes: None,
         drag: None,
         hover_btn: None,
+        size_open: false,
+        panel: None,
+        hover_panel: None,
         toolbar: None,
         edit: None,
         last_down: None,
         want_close: false,
+        success: false,
         errors: Vec::new(),
     };
     SESSION.with(|c| *c.borrow_mut() = Some(session));
 
     unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            ox,
-            oy,
-            sw,
-            sh,
-            SWP_SHOWWINDOW,
-        );
+        SetWindowPos(hwnd, HWND_TOPMOST, ox, oy, sw, sh, SWP_SHOWWINDOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
     }
@@ -182,7 +206,7 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
             redraw(s);
         }
     });
-    crate::log(&format!("overlay open {}x{}", sw, sh));
+    crate::log(&format!("overlay open {}x{} at ({},{})", sw, sh, ox, oy));
     Ok(())
 }
 
@@ -190,10 +214,28 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
 // Rendering
 // ---------------------------------------------------------------------------
 
+fn effective_shapes(s: &Session) -> &[Shape] {
+    match s.live_shapes.as_deref() {
+        Some(v) => v,
+        None => s.store.shapes(),
+    }
+}
+
 fn redraw(s: &mut Session) {
     render::copy_pixmap(&mut s.frame, &s.base);
 
-    render::draw_shapes(&mut s.frame, s.store.shapes(), s.current.as_ref(), 0.0, 0.0, &s.base);
+    {
+        let Session {
+            frame,
+            base,
+            store,
+            live_shapes,
+            current,
+            ..
+        } = s;
+        let shapes: &[Shape] = live_shapes.as_deref().unwrap_or(store.shapes());
+        render::draw_shapes(frame, shapes, current.as_ref(), 0.0, 0.0, base);
+    }
 
     if let Some(sel) = s.sel {
         let show_handles = s.stage == Stage::Adjust && s.drag.is_none();
@@ -208,16 +250,27 @@ fn redraw(s: &mut Session) {
                 &tb,
                 s.tool,
                 s.color_idx,
+                s.stroke,
                 s.store.can_undo(),
                 s.store.can_redo(),
+                s.size_open,
                 s.hover_btn,
             );
+            if s.size_open {
+                let panel = render::layout_width_panel(&tb, s.sw, s.sh);
+                render::draw_width_panel(&mut s.frame, &panel, s.stroke, s.hover_panel);
+                s.panel = Some(panel);
+            } else {
+                s.panel = None;
+            }
             s.toolbar = Some(tb);
         } else {
             s.toolbar = None;
+            s.panel = None;
         }
     } else {
         s.toolbar = None;
+        s.panel = None;
     }
 
     if s.stage == Stage::Select && s.drag.is_none() {
@@ -249,33 +302,40 @@ fn draw_hint(s: &mut Session) {
 }
 
 fn present(s: &mut Session) {
-    render::to_bgra(&s.frame, &mut s.present);
+    present_pixmap(s.hwnd, &s.frame, &mut s.present);
+}
+
+/// Blit an opaque RGBA pixmap onto a window's client area via GDI.
+pub fn present_pixmap(hwnd: HWND, pix: &Pixmap, buf: &mut Vec<u8>) {
+    let w = pix.width() as i32;
+    let h = pix.height() as i32;
+    render::to_bgra(pix, buf);
     unsafe {
         let mut bmi: BITMAPINFO = zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = s.sw;
-        bmi.bmiHeader.biHeight = -s.sh;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
-        let hdc = GetDC(s.hwnd);
+        let hdc = GetDC(hwnd);
         if !hdc.is_null() {
             StretchDIBits(
                 hdc,
                 0,
                 0,
-                s.sw,
-                s.sh,
+                w,
+                h,
                 0,
                 0,
-                s.sw,
-                s.sh,
-                s.present.as_ptr() as *const c_void,
+                w,
+                h,
+                buf.as_ptr() as *const c_void,
                 &bmi,
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
-            ReleaseDC(s.hwnd, hdc);
+            ReleaseDC(hwnd, hdc);
         }
     }
 }
@@ -294,17 +354,13 @@ fn cursor_pos(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
-fn config_ref() -> Option<&'static Config> {
-    crate::CONFIG.get()
-}
-
 fn config_or_default() -> Config {
-    config_ref().cloned().unwrap_or_default()
+    crate::CONFIG.get().cloned().unwrap_or_default()
 }
 
-/// Complete the capture: export, clipboard and/or PNG. Returns true when the
-/// overlay should close.
-fn finish(s: &mut Session) -> bool {
+/// Complete the capture: export, clipboard / PNG / history and optionally pin.
+/// Returns true when the overlay should close.
+fn finish(s: &mut Session, pin_after: bool) -> bool {
     if s.edit.is_some() {
         commit_edit(s);
     }
@@ -314,27 +370,66 @@ fn finish(s: &mut Session) -> bool {
     if sel.w < 2 || sel.h < 2 {
         return false;
     }
-    let Some(out) = render::export_pixmap(&s.base, &sel, s.store.shapes()) else {
+    let shapes: Vec<Shape> = effective_shapes(s).to_vec();
+    let Some(out) = render::export_pixmap(&s.base, &sel, &shapes) else {
         s.errors.push("导出图片失败".into());
         return false;
     };
     let cfg = config_or_default();
+    let run = crate::run_opts();
     let w = out.width() as i32;
     let h = out.height() as i32;
-    if cfg.copy_to_clipboard {
+
+    if run.copy.unwrap_or(cfg.copy_to_clipboard) {
         if capture::copy_rgba_to_clipboard(w, h, out.data()) {
             crate::log(&format!("clipboard ok {}x{}", w, h));
         } else {
             s.errors.push("写入剪贴板失败".into());
         }
     }
-    if cfg.save_to_file {
-        let dir = cfg.resolve_save_dir();
-        match capture::save_png(&out, &dir) {
-            Ok(path) => crate::log(&format!("saved {}", path.display())),
+
+    if let Some(path) = run.output.clone() {
+        // Explicit --output: always write exactly there, never touch the default dir or history.
+        match capture::save_png_to(&out, &path) {
+            Ok(()) => crate::log(&format!("saved {}", path.display())),
             Err(e) => s.errors.push(e),
         }
+    } else {
+        let mut saved: Option<PathBuf> = None;
+        if run.save.unwrap_or(cfg.save_to_file) {
+            match capture::save_png(&out, &cfg.resolve_save_dir()) {
+                Ok(path) => {
+                    crate::log(&format!("saved {}", path.display()));
+                    saved = Some(path);
+                }
+                Err(e) => s.errors.push(e),
+            }
+        }
+        // History is a desktop feature; CLI hosts manage their own files.
+        if !run.cli && cfg.history_limit > 0 {
+            let hist_path = match saved {
+                Some(p) => Some(p),
+                None => match capture::save_png(&out, &history::history_dir()) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        s.errors.push(e);
+                        None
+                    }
+                },
+            };
+            if let Some(p) = hist_path {
+                history::record(&p, out.width(), out.height(), cfg.history_limit);
+            }
+        }
     }
+
+    if pin_after || run.pin {
+        pin::open(out, s.ox + sel.x + 12, s.oy + sel.y + 12);
+    }
+
+    // Any failed requested output (clipboard / file) turns the run into a failure
+    // so CLI hosts get exit code 3 instead of a silent success.
+    s.success = s.errors.is_empty();
     true
 }
 
@@ -343,31 +438,54 @@ fn make_shape(tool: Tool, x: i32, y: i32, color: [u8; 4], stroke: f32) -> Option
     Some(match tool {
         Tool::Rect => Shape::rect(fx, fy, fx, fy, color, stroke),
         Tool::Ellipse => Shape::ellipse(fx, fy, fx, fy, color, stroke),
+        Tool::Line => Shape::line(fx, fy, fx, fy, color, stroke),
         Tool::Arrow => Shape::arrow(fx, fy, fx, fy, color, stroke),
         Tool::Pen => Shape::pen(vec![(fx, fy)], color, stroke),
+        Tool::Highlight => Shape::highlight(vec![(fx, fy)], color, stroke),
         Tool::Mosaic => Shape::mosaic(vec![(fx, fy)]),
-        Tool::Text | Tool::Select => return None,
+        Tool::Text | Tool::Number | Tool::Eraser | Tool::Select => return None,
     })
+}
+
+fn push_point(points: &mut Vec<(f32, f32)>, fx: f32, fy: f32) {
+    let last = points.last().copied().unwrap_or((fx, fy));
+    let dx = last.0 - fx;
+    let dy = last.1 - fy;
+    if dx * dx + dy * dy >= 4.0 {
+        points.push((fx, fy));
+    }
 }
 
 fn update_shape(shape: &mut Shape, x: i32, y: i32) {
     let (fx, fy) = (x as f32, y as f32);
     match &mut shape.kind {
-        crate::model::ShapeKind::Rect { x1, y1, .. }
-        | crate::model::ShapeKind::Ellipse { x1, y1, .. }
-        | crate::model::ShapeKind::Arrow { x1, y1, .. } => {
+        ShapeKind::Rect { x1, y1, .. }
+        | ShapeKind::Ellipse { x1, y1, .. }
+        | ShapeKind::Line { x1, y1, .. }
+        | ShapeKind::Arrow { x1, y1, .. } => {
             *x1 = fx;
             *y1 = fy;
         }
-        crate::model::ShapeKind::Pen { points } | crate::model::ShapeKind::Mosaic { points } => {
-            let last = points.last().copied().unwrap_or((fx, fy));
-            let dx = last.0 - fx;
-            let dy = last.1 - fy;
-            if dx * dx + dy * dy >= 4.0 {
-                points.push((fx, fy));
-            }
+        ShapeKind::Pen { points }
+        | ShapeKind::Highlight { points }
+        | ShapeKind::Mosaic { points } => push_point(points, fx, fy),
+        ShapeKind::Text { .. } | ShapeKind::Number { .. } => {}
+    }
+}
+
+/// Eraser: remove the topmost shape touched by `(x, y)` (one undo step each).
+fn erase_at(s: &mut Session, x: i32, y: i32) {
+    let (fx, fy) = (x as f32, y as f32);
+    if let Some(idx) = s
+        .store
+        .shapes()
+        .iter()
+        .rposition(|sh| render::hit_shape(sh, fx, fy, 2.0))
+    {
+        if s.store.remove_at(idx) {
+            crate::log(&format!("erased shape #{idx}"));
+            redraw(s);
         }
-        crate::model::ShapeKind::Text { .. } => {}
     }
 }
 
@@ -527,7 +645,17 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
         return;
     }
 
-    // 1) Toolbar buttons first.
+    // 1) Width panel floats above the toolbar, so it gets the first hit test.
+    if s.stage == Stage::Adjust && s.size_open {
+        if let Some(panel) = s.panel.as_ref() {
+            if let Some(idx) = render::hit_panel(panel, x, y) {
+                click_panel(s, idx);
+                return;
+            }
+        }
+    }
+
+    // 2) Toolbar buttons.
     if s.stage == Stage::Adjust {
         if let Some(tb) = s.toolbar.as_ref() {
             if let Some(idx) = render::hit_toolbar(tb, x, y) {
@@ -535,6 +663,13 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                 return;
             }
         }
+    }
+
+    // 3) Any other click dismisses an open width panel and proceeds normally.
+    if s.size_open {
+        s.size_open = false;
+        s.hover_panel = None;
+        redraw(s);
     }
 
     let now = Instant::now();
@@ -563,7 +698,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
             if s.tool == Tool::Select {
                 let handle = hit_handle(&sel, x, y, 9);
                 if is_double && handle.is_none() && sel.contains(x, y) {
-                    if finish(s) {
+                    if finish(s, false) {
                         s.want_close = true;
                     }
                     return;
@@ -573,6 +708,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                         orig: sel,
                         start: (x, y),
                         handle: h,
+                        shapes: s.store.shapes().to_vec(),
                     });
                     unsafe {
                         SetCapture(s.hwnd);
@@ -581,6 +717,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                     s.drag = Some(Drag::MoveSel {
                         orig: sel,
                         start: (x, y),
+                        shapes: s.store.shapes().to_vec(),
                     });
                     unsafe {
                         SetCapture(s.hwnd);
@@ -592,6 +729,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                     s.stage = Stage::Select;
                     s.store.clear();
                     s.current = None;
+                    s.live_shapes = None;
                     s.toolbar = None;
                     s.drag = Some(Drag::NewSel { start: (px, py) });
                     unsafe {
@@ -601,6 +739,19 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
             } else if sel.contains(x, y) {
                 match s.tool {
                     Tool::Text => start_text_edit(s, x, y),
+                    Tool::Number => {
+                        let color = PALETTE[s.color_idx.min(PALETTE.len() - 1)];
+                        let n = next_number(s.store.shapes());
+                        s.store.push(Shape::number(x as f32, y as f32, n, color));
+                        redraw(s);
+                    }
+                    Tool::Eraser => {
+                        s.drag = Some(Drag::Erase);
+                        unsafe {
+                            SetCapture(s.hwnd);
+                        }
+                        erase_at(s, x, y);
+                    }
                     _ => {
                         let color = PALETTE[s.color_idx.min(PALETTE.len() - 1)];
                         s.current = make_shape(s.tool, x, y, color, s.stroke);
@@ -616,14 +767,18 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
 }
 
 fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
-    // Hover highlight when idle over the toolbar.
+    // Hover highlight when idle over the width panel / toolbar.
     if s.stage == Stage::Adjust && s.drag.is_none() && s.edit.is_none() {
-        let idx = s
-            .toolbar
-            .as_ref()
-            .and_then(|tb| render::hit_toolbar(tb, x, y));
-        if idx != s.hover_btn {
-            s.hover_btn = idx;
+        let panel_idx = if s.size_open {
+            s.panel.as_ref().and_then(|p| render::hit_panel(p, x, y))
+        } else {
+            None
+        };
+        let btn_idx = s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, x, y));
+        let next_btn = if panel_idx.is_some() { None } else { btn_idx };
+        if panel_idx != s.hover_panel || next_btn != s.hover_btn {
+            s.hover_panel = panel_idx;
+            s.hover_btn = next_btn;
             redraw(s);
         }
         return;
@@ -639,23 +794,55 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
             s.drag = Some(Drag::NewSel { start });
             redraw(s);
         }
-        Drag::MoveSel { orig, start } => {
+        Drag::MoveSel { orig, start, shapes } => {
             let bounds = IRect::new(0, 0, s.sw, s.sh);
-            s.sel = Some(move_rect_clamped(&orig, x - start.0, y - start.1, &bounds));
-            s.drag = Some(Drag::MoveSel { orig, start });
+            let next = move_rect_clamped(&orig, x - start.0, y - start.1, &bounds);
+            let dx = (next.x - orig.x) as f32;
+            let dy = (next.y - orig.y) as f32;
+            s.sel = Some(next);
+            s.live_shapes = if dx == 0.0 && dy == 0.0 {
+                None
+            } else {
+                Some(
+                    shapes
+                        .iter()
+                        .map(|sh| sh.transform(0.0, 0.0, 1.0, 1.0, dx, dy))
+                        .collect(),
+                )
+            };
+            s.drag = Some(Drag::MoveSel { orig, start, shapes });
             redraw(s);
         }
         Drag::ResizeSel {
             orig,
             start,
             handle,
+            shapes,
         } => {
             let bounds = IRect::new(0, 0, s.sw, s.sh);
-            s.sel = Some(resize_rect(&orig, handle, x - start.0, y - start.1, &bounds));
+            let next = resize_rect(&orig, handle, x - start.0, y - start.1, &bounds);
+            let sx = next.w as f32 / orig.w.max(1) as f32;
+            let sy = next.h as f32 / orig.h.max(1) as f32;
+            let affects_left = matches!(handle, Handle::W | Handle::NW | Handle::SW);
+            let affects_top = matches!(handle, Handle::N | Handle::NW | Handle::NE);
+            let ax = if affects_left { orig.right() as f32 } else { orig.x as f32 };
+            let ay = if affects_top { orig.bottom() as f32 } else { orig.y as f32 };
+            s.sel = Some(next);
+            s.live_shapes = if (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4 {
+                None
+            } else {
+                Some(
+                    shapes
+                        .iter()
+                        .map(|sh| sh.transform(ax, ay, sx, sy, 0.0, 0.0))
+                        .collect(),
+                )
+            };
             s.drag = Some(Drag::ResizeSel {
                 orig,
                 start,
                 handle,
+                shapes,
             });
             redraw(s);
         }
@@ -670,6 +857,11 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
                 }
             }
             s.drag = Some(Drag::Shape);
+        }
+        Drag::Erase => {
+            let (px, py) = clamp_pt(x, y, s.sw, s.sh);
+            s.drag = Some(Drag::Erase);
+            erase_at(s, px, py);
         }
     }
 }
@@ -690,6 +882,7 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
                 s.stage = Stage::Adjust;
                 s.store.clear();
                 s.current = None;
+                s.live_shapes = None;
                 s.tool = Tool::Select;
                 s.hover_btn = None;
             } else {
@@ -700,6 +893,10 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
             redraw(s);
         }
         Drag::MoveSel { .. } | Drag::ResizeSel { .. } => {
+            // Commit the transformed annotations as a single undoable step.
+            if let Some(shapes) = s.live_shapes.take() {
+                s.store.replace_all(shapes);
+            }
             s.hover_btn = None;
             redraw(s);
         }
@@ -707,6 +904,11 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
             if let Some(cur) = s.current.take() {
                 s.store.push(cur);
             }
+            redraw(s);
+        }
+        Drag::Erase => {
+            // Repaint so the toolbar (hidden while dragging) comes back immediately.
+            s.hover_btn = None;
             redraw(s);
         }
     }
@@ -719,6 +921,10 @@ fn click_button(s: &mut Session, idx: usize) {
     match btn.action {
         BtnAction::Tool(t) => {
             s.tool = t;
+            if s.size_open {
+                s.size_open = false;
+                s.hover_panel = None;
+            }
             s.hover_btn = Some(idx);
             redraw(s);
         }
@@ -726,6 +932,15 @@ fn click_button(s: &mut Session, idx: usize) {
             s.color_idx = i.min(PALETTE.len() - 1);
             s.hover_btn = Some(idx);
             redraw(s);
+        }
+        BtnAction::WidthOpen => {
+            s.size_open = !s.size_open;
+            s.hover_panel = None;
+            s.hover_btn = Some(idx);
+            redraw(s);
+        }
+        BtnAction::Width(_) => {
+            // Width buttons only exist in the popup panel.
         }
         BtnAction::Undo => {
             if s.store.undo() {
@@ -737,14 +952,32 @@ fn click_button(s: &mut Session, idx: usize) {
                 redraw(s);
             }
         }
+        BtnAction::Pin => {
+            if finish(s, true) {
+                s.want_close = true;
+            }
+        }
         BtnAction::Finish => {
-            if finish(s) {
+            if finish(s, false) {
                 s.want_close = true;
             }
         }
         BtnAction::Cancel => {
             s.want_close = true;
         }
+    }
+}
+
+fn click_panel(s: &mut Session, idx: usize) {
+    let Some(btn) = s.panel.as_ref().and_then(|p| p.buttons.get(idx)).copied() else {
+        return;
+    };
+    if let BtnAction::Width(i) = btn.action {
+        s.stroke = STROKE_WIDTHS[i.min(STROKE_WIDTHS.len() - 1)];
+        s.size_open = false;
+        s.hover_panel = None;
+        crate::log(&format!("stroke width -> {}", s.stroke));
+        redraw(s);
     }
 }
 
@@ -758,9 +991,15 @@ fn on_key_down(s: &mut Session, vk: u32) {
     }
     let vk = vk as u16;
     if vk == VK_ESCAPE {
-        s.want_close = true;
+        if s.size_open {
+            s.size_open = false;
+            s.hover_panel = None;
+            redraw(s);
+        } else {
+            s.want_close = true;
+        }
     } else if vk == VK_RETURN {
-        if finish(s) {
+        if finish(s, false) {
             s.want_close = true;
         }
     } else if vk == 0x5A {
@@ -780,7 +1019,7 @@ fn on_key_down(s: &mut Session, vk: u32) {
         }
     } else if vk == 0x43 {
         // Ctrl+C
-        if key_down(VK_CONTROL) && finish(s) {
+        if key_down(VK_CONTROL) && finish(s, false) {
             s.want_close = true;
         }
     }
@@ -834,7 +1073,13 @@ unsafe extern "system" fn overlay_wndproc(
             }
             WM_RBUTTONUP => {
                 if s.edit.is_none() {
-                    s.want_close = true;
+                    if s.size_open {
+                        s.size_open = false;
+                        s.hover_panel = None;
+                        redraw(s);
+                    } else {
+                        s.want_close = true;
+                    }
                 }
                 handled = Some(0);
             }
@@ -869,7 +1114,10 @@ unsafe extern "system" fn overlay_wndproc(
             WM_SETCURSOR => {
                 let hit = (lparam & 0xFFFF) as u32;
                 if hit == HTCLIENT {
-                    let cursor = if s.stage == Stage::Select || s.tool.is_drawing() {
+                    let cursor = if s.stage == Stage::Select
+                        || s.tool.is_drawing()
+                        || s.tool == Tool::Eraser
+                    {
                         IDC_MSG_CROSS
                     } else {
                         IDC_MSG_ARROW
@@ -877,6 +1125,11 @@ unsafe extern "system" fn overlay_wndproc(
                     SetCursor(LoadCursorW(null_mut(), cursor));
                     handled = Some(1);
                 }
+            }
+            WM_CLOSE => {
+                // Alt+F4 or an external close request cancels the capture.
+                s.want_close = true;
+                handled = Some(0);
             }
             WM_DESTROY => {
                 handled = Some(0);
@@ -900,14 +1153,25 @@ unsafe extern "system" fn overlay_wndproc(
             for e in &s.errors {
                 crate::log(&format!("error: {e}"));
             }
-            if !s.errors.is_empty() {
+            let run = crate::run_opts();
+            if !s.errors.is_empty() && !run.cli {
                 let msg = s.errors.join("\n");
                 let title = wide("RustShot");
                 let text = wide(&msg);
                 MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
             }
+            let code = if s.success {
+                crate::cli::EXIT_OK
+            } else if !s.errors.is_empty() {
+                crate::cli::EXIT_FAILED
+            } else {
+                crate::cli::EXIT_CANCELLED
+            };
+            crate::log(&format!("overlay closed success={} code={}", s.success, code));
+            crate::cli_finished(code);
+        } else {
+            crate::log("overlay closed");
         }
-        crate::log("overlay closed");
         return 0;
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)

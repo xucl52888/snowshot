@@ -18,6 +18,8 @@ pub struct Config {
     pub save_to_file: bool,
     /// Font height (physical pixels) of the text tool.
     pub text_size_px: f32,
+    /// How many recent captures to remember in the tray history (0 disables).
+    pub history_limit: usize,
 }
 
 impl Default for Config {
@@ -28,6 +30,7 @@ impl Default for Config {
             copy_to_clipboard: true,
             save_to_file: true,
             text_size_px: 22.0,
+            history_limit: 30,
         }
     }
 }
@@ -38,6 +41,9 @@ pub fn parse(text: &str) -> Config {
         .map(|mut c| {
             if c.text_size_px < 8.0 || c.text_size_px > 200.0 {
                 c.text_size_px = 22.0;
+            }
+            if c.history_limit > 200 {
+                c.history_limit = 200;
             }
             c
         })
@@ -153,6 +159,14 @@ mod tests {
         assert!(c.copy_to_clipboard);
         assert!(c.save_to_file);
         assert_eq!(c.hotkey_vk(), 0x70);
+        assert_eq!(c.history_limit, 30);
+    }
+
+    #[test]
+    fn history_limit_is_clamped() {
+        assert_eq!(parse(r#"{ "history_limit": 0 }"#).history_limit, 0);
+        assert_eq!(parse(r#"{ "history_limit": 5 }"#).history_limit, 5);
+        assert_eq!(parse(r#"{ "history_limit": 9999 }"#).history_limit, 200);
     }
 
     #[test]

@@ -1,8 +1,25 @@
-//! Manual end-to-end driver: posts a box selection + Enter to a running
-//! RustShot overlay (no physical mouse needed). Run with:
-//!   cargo run --example drive_overlay
-//! Optional args: `rect` (draw a rectangle with the toolbar first) and/or
-//! `text` (type into the inline text box).
+//! Manual end-to-end driver for a running RustShot overlay (no physical mouse
+//! needed): posts mouse/keyboard messages straight to the overlay window.
+//!
+//!   cargo run --example drive_overlay -- [--sel x0,y0,x1,y1] <cmd>...
+//!
+//! Commands (executed in order):
+//!   rect | line | arrow | pen | highlight | mosaic   pick tool, drag a sample shape
+//!   tool:<0..10>                                     click a toolbar tool button
+//!   click:x,y                                        left click inside the overlay
+//!   drag:x0,y0,x1,y1                                 left drag
+//!   number:x,y                                        place a step number
+//!   erase:x0,y0,x1,y1                                eraser drag
+//!   width:<0..3>                                     open width panel and pick a width
+//!   color:<0..5>                                     pick a palette colour
+//!   undo | redo                                      toolbar undo / redo
+//!   text:CONTENT                                     text tool + type + Enter
+//!   movesel:dx,dy                                    Select tool, drag selection by delta
+//!   resize:dx,dy                                     Select tool, drag SE handle by delta
+//!   pin                                              click toolbar pin button (finishes)
+//!   finish                                           click green ✓ (finishes)
+//!   enter | esc                                      keyboard finish / cancel
+//!   wait:ms                                          sleep
 
 use std::ptr::null;
 use std::thread::sleep;
@@ -12,6 +29,21 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const MK_LBUTTON: usize = 0x0001;
+
+// Must match render.rs toolbar geometry.
+const TB_BTN: i32 = 36;
+const TB_PAD: i32 = 6;
+const TB_H: i32 = 44;
+const TB_GAP: i32 = 9;
+const TB_COLOR_W: i32 = 28;
+const N_TOOLS: i32 = 11;
+const N_COLORS: i32 = 6;
+const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + N_COLORS * TB_COLOR_W + TB_GAP + 3 * TB_BTN
+    + TB_GAP
+    + 3 * TB_BTN
+    + TB_PAD * 2;
+const PANEL_W: i32 = 4 * 42 + 10;
+const PANEL_H: i32 = 40;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -44,11 +76,84 @@ unsafe fn drag(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32) {
 
 unsafe fn press(hwnd: HWND, vk: u16) {
     PostMessageW(hwnd, WM_KEYDOWN, vk as usize, 0);
-    sleep(Duration::from_millis(200));
+    sleep(Duration::from_millis(220));
+}
+
+fn parse_pair(s: &str) -> (i32, i32) {
+    let mut it = s.split(',');
+    let a = it.next().and_then(|v| v.parse().ok()).expect("pair x,y");
+    let b = it.next().and_then(|v| v.parse().ok()).expect("pair x,y");
+    (a, b)
+}
+
+fn parse_quad(s: &str) -> (i32, i32, i32, i32) {
+    let v: Vec<i32> = s
+        .split(',')
+        .map(|p| p.parse().expect("quad x0,y0,x1,y1"))
+        .collect();
+    assert_eq!(v.len(), 4, "quad needs 4 numbers");
+    (v[0], v[1], v[2], v[3])
+}
+
+struct Layout {
+    pill_x: i32,
+    pill_y: i32,
+}
+
+impl Layout {
+    /// Toolbar button index → centre. Order: tools(0..10), colours(11..16), width(17), undo(18), redo(19), pin(20), finish(21), cancel(22).
+    fn slot(&self, slot: i32) -> (i32, i32) {
+        let mut x = self.pill_x + TB_PAD;
+        if slot < N_TOOLS {
+            return (x + slot * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2);
+        }
+        x += N_TOOLS * TB_BTN + TB_GAP;
+        let color_slot = slot - N_TOOLS;
+        if color_slot < N_COLORS {
+            return (
+                x + color_slot * TB_COLOR_W + TB_COLOR_W / 2,
+                self.pill_y + TB_H / 2,
+            );
+        }
+        x += N_COLORS * TB_COLOR_W + TB_GAP;
+        let after = slot - N_TOOLS - N_COLORS; // 0 width, 1 undo, 2 redo, then gap, 3 pin, 4 finish, 5 cancel
+        if after < 3 {
+            return (x + after * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2);
+        }
+        x += 3 * TB_BTN + TB_GAP;
+        (x + (after - 3) * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2)
+    }
+
+    fn panel_slot(&self, i: i32) -> (i32, i32) {
+        let w = PANEL_W;
+        let mut y = self.pill_y - 8 - PANEL_H;
+        if y < 6 {
+            y = self.pill_y + TB_H + 8;
+        }
+        let mut x = self.pill_x + PILL_W - w - 4;
+        if x < 6 {
+            x = 6;
+        }
+        (x + 6 + i * 42 + 20, y + PANEL_H / 2)
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut sel = (300, 300, 900, 700);
+    let mut cmds: Vec<String> = Vec::new();
+    let mut k = 0;
+    while k < args.len() {
+        if args[k] == "--sel" {
+            let (a, b, c, d) = parse_quad(&args[k + 1]);
+            sel = (a, b, c, d);
+            k += 2;
+        } else {
+            cmds.push(args[k].clone());
+            k += 1;
+        }
+    }
+
     let cls = wide("RustShotOverlay");
     unsafe {
         let h = FindWindowW(cls.as_ptr(), null());
@@ -56,50 +161,150 @@ fn main() {
             eprintln!("overlay window not found");
             std::process::exit(1);
         }
-        // Selection: (300,300) -> (900,700)
-        drag(h, 300, 300, 900, 700);
-        println!("selection sent");
+        let (x0, y0, x1, y1) = sel;
+        drag(h, x0, y0, x1, y1);
+        println!("selection ({x0},{y0})->({x1},{y1})");
 
-        if args.iter().any(|a| a == "rect") {
-            // Toolbar sits under the selection (bottom = 700); second tool button is Rect.
-            let cx = (300 + 900) / 2;
-            let tb_x = cx - 603 / 2;
-            let tb_y = 700 + 10;
-            let rect_btn_x = tb_x + 6 + 36 + 18;
-            let btn_y = tb_y + 22;
-            click(h, rect_btn_x, btn_y);
-            println!("rect tool clicked at ({rect_btn_x},{btn_y})");
-            drag(h, 420, 380, 620, 500);
-            println!("rectangle drawn");
+        let pill_x = (x0 + x1) / 2 - PILL_W / 2;
+        let mut pill_y = y1 + 10;
+        if pill_y + TB_H > 1080 {
+            pill_y = y0 - 10 - TB_H;
         }
+        let lay = Layout { pill_x, pill_y };
 
-        if args.iter().any(|a| a == "text") {
-            // 7th tool button = Text; click inside selection, then fill the EDIT child.
-            let cx = (300 + 900) / 2;
-            let tb_x = cx - 603 / 2;
-            let tb_y = 700 + 10;
-            let text_btn_x = tb_x + 6 + 36 * 6 + 18;
-            click(h, text_btn_x, tb_y + 22);
-            click(h, 450, 600);
-            sleep(Duration::from_millis(200));
-            let edit_cls = wide("EDIT");
-            let edit = FindWindowExW(h, std::ptr::null_mut(), edit_cls.as_ptr(), std::ptr::null());
-            println!("edit child: {edit:?}");
-            if !edit.is_null() {
-                let content = wide("你好 RustShot 文字工具");
-                SendMessageW(edit, WM_SETTEXT, 0, content.as_ptr() as isize);
-                sleep(Duration::from_millis(100));
-                PostMessageW(edit, WM_KEYDOWN, 0x0D, 0); // VK_RETURN commits
-                sleep(Duration::from_millis(300));
-                println!("text committed");
+        for cmd in &cmds {
+            let (name, arg) = match cmd.split_once(':') {
+                Some((n, a)) => (n, Some(a)),
+                None => (cmd.as_str(), None),
+            };
+            match name {
+                // ---- shape tools with a sample drag ----
+                "rect" | "ellipse" | "arrow" | "pen" | "mosaic" | "line" | "highlight" => {
+                    let tool_idx = match name {
+                        "rect" => 1,
+                        "ellipse" => 2,
+                        "line" => 3,
+                        "arrow" => 4,
+                        "pen" => 5,
+                        "highlight" => 6,
+                        "mosaic" => 7,
+                        _ => unreachable!(),
+                    };
+                    let (bx, by) = lay.slot(tool_idx);
+                    click(h, bx, by);
+                    let ax = x0 + 60;
+                    let ay = y0 + 60;
+                    drag(h, ax, ay, ax + 160, ay + 90);
+                    println!("{name} drawn");
+                }
+                "tool" => {
+                    let idx: i32 = arg.unwrap().parse().unwrap();
+                    let (bx, by) = lay.slot(idx);
+                    click(h, bx, by);
+                }
+                "color" => {
+                    let idx: i32 = arg.unwrap().parse().unwrap();
+                    let (bx, by) = lay.slot(N_TOOLS + idx);
+                    click(h, bx, by);
+                }
+                "width" => {
+                    let idx: i32 = arg.unwrap().parse().unwrap();
+                    let (wx, wy) = lay.slot(N_TOOLS + N_COLORS);
+                    click(h, wx, wy); // open the width panel
+                    let (px, py) = lay.panel_slot(idx);
+                    click(h, px, py);
+                    println!("width {idx} chosen");
+                }
+                "undo" | "redo" => {
+                    let slot = if name == "undo" { 18 } else { 19 };
+                    let (bx, by) = lay.slot(slot);
+                    click(h, bx, by);
+                }
+                "click" => {
+                    let (x, y) = parse_pair(arg.unwrap());
+                    click(h, x, y);
+                }
+                "drag" => {
+                    let (a, b, c, d) = parse_quad(arg.unwrap());
+                    drag(h, a, b, c, d);
+                }
+                "number" => {
+                    let (x, y) = parse_pair(arg.unwrap());
+                    let (bx, by) = lay.slot(9);
+                    click(h, bx, by);
+                    click(h, x, y);
+                    println!("number placed at ({x},{y})");
+                }
+                "erase" => {
+                    let (a, b, c, d) = parse_quad(arg.unwrap());
+                    let (bx, by) = lay.slot(10);
+                    click(h, bx, by);
+                    // small helper: drag in steps so every intermediate mouse move erases
+                    drag(h, a, b, c, d);
+                    println!("erased along ({a},{b})->({c},{d})");
+                }
+                "text" => {
+                    let (bx, by) = lay.slot(8);
+                    click(h, bx, by);
+                    click(h, x0 + 150, y1 - 80);
+                    sleep(Duration::from_millis(200));
+                    let edit_cls = wide("EDIT");
+                    let edit = FindWindowExW(
+                        h,
+                        std::ptr::null_mut(),
+                        edit_cls.as_ptr(),
+                        std::ptr::null(),
+                    );
+                    if edit.is_null() {
+                        println!("edit child not found");
+                    } else {
+                        let content = wide(arg.unwrap_or("你好 RustShot 文字工具"));
+                        SendMessageW(edit, WM_SETTEXT, 0, content.as_ptr() as isize);
+                        sleep(Duration::from_millis(100));
+                        PostMessageW(edit, WM_KEYDOWN, 0x0D, 0);
+                        sleep(Duration::from_millis(300));
+                        println!("text committed");
+                    }
+                }
+                "movesel" => {
+                    let (dx, dy) = parse_pair(arg.unwrap());
+                    let (bx, by) = lay.slot(0);
+                    click(h, bx, by);
+                    let cx = (x0 + x1) / 2;
+                    let cy = (y0 + y1) / 2;
+                    drag(h, cx, cy, cx + dx, cy + dy);
+                    println!("selection moved by ({dx},{dy})");
+                }
+                "resize" => {
+                    let (dx, dy) = parse_pair(arg.unwrap());
+                    let (bx, by) = lay.slot(0);
+                    click(h, bx, by);
+                    drag(h, x1, y1, x1 + dx, y1 + dy);
+                    println!("selection resized SE by ({dx},{dy})");
+                }
+                "pin" => {
+                    let (bx, by) = lay.slot(20);
+                    click(h, bx, by);
+                    println!("pin clicked");
+                }
+                "finish" => {
+                    let (bx, by) = lay.slot(21);
+                    click(h, bx, by);
+                    println!("finish clicked");
+                }
+                "enter" => press(h, 0x0D),
+                "esc" => press(h, 0x1B),
+                "wait" => sleep(Duration::from_millis(arg.unwrap().parse().unwrap())),
+                other => {
+                    eprintln!("unknown command: {other}");
+                    std::process::exit(2);
+                }
             }
         }
-
-        press(h, 0x0D); // VK_RETURN
-        sleep(Duration::from_millis(900));
+        sleep(Duration::from_millis(800));
         let h2 = FindWindowW(cls.as_ptr(), null());
         println!(
-            "overlay after enter: {}",
+            "overlay after commands: {}",
             if h2.is_null() { "closed" } else { "still open" }
         );
     }
