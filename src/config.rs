@@ -20,6 +20,9 @@ pub struct Config {
     pub text_size_px: f32,
     /// How many recent captures to remember in the tray history (0 disables).
     pub history_limit: usize,
+    /// Screen recorder encoder: "auto" (default, allow a hardware encoder when
+    /// one is available) or "software" (force the Microsoft software encoder).
+    pub record_encoder: String,
 }
 
 impl Default for Config {
@@ -31,6 +34,7 @@ impl Default for Config {
             save_to_file: true,
             text_size_px: 22.0,
             history_limit: 30,
+            record_encoder: "auto".to_string(),
         }
     }
 }
@@ -45,6 +49,10 @@ pub fn parse(text: &str) -> Config {
             if c.history_limit > 200 {
                 c.history_limit = 200;
             }
+            c.record_encoder = match c.record_encoder.trim().to_ascii_lowercase().as_str() {
+                "software" | "sw" => "software".to_string(),
+                _ => "auto".to_string(),
+            };
             c
         })
         .unwrap_or_default()
@@ -160,6 +168,15 @@ mod tests {
         assert!(c.save_to_file);
         assert_eq!(c.hotkey_vk(), 0x70);
         assert_eq!(c.history_limit, 30);
+    }
+
+    #[test]
+    fn record_encoder_is_normalised() {
+        assert_eq!(parse("{}").record_encoder, "auto");
+        assert_eq!(parse(r#"{ "record_encoder": "hardware" }"#).record_encoder, "auto");
+        assert_eq!(parse(r#"{ "record_encoder": "software" }"#).record_encoder, "software");
+        assert_eq!(parse(r#"{ "record_encoder": "SW" }"#).record_encoder, "software");
+        assert_eq!(parse(r#"{ "record_encoder": "bogus" }"#).record_encoder, "auto");
     }
 
     #[test]

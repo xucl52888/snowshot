@@ -26,13 +26,20 @@ fn paint(hwnd: HWND) {
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, 0x00141414); // RGB(20,20,20)
 
+        // OCR_TARGET_PX=14 renders dense small UI-like text (for encoder quality
+        // probes); the default 48px two-line layout is the OCR e2e target.
+        let px: i32 = std::env::var("OCR_TARGET_PX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(48);
+        let small = px <= 20;
         let face = wide("Microsoft YaHei UI");
         let font = CreateFontW(
-            -48,
+            -px,
             0,
             0,
             0,
-            700,
+            if small { 400 } else { 700 },
             0,
             0,
             0,
@@ -45,19 +52,45 @@ fn paint(hwnd: HWND) {
         );
         let old = SelectObject(hdc, font as HGDIOBJ);
 
-        let lines = ["你好，世界！Hello RustShot", "OCR 文字识别测试 2026"];
-        let mut y = 60;
-        for line in lines {
-            let w = wide(line);
-            let mut r = RECT { left: 48, top: y, right: W - 20, bottom: y + 90 };
-            DrawTextW(
-                hdc,
-                w.as_ptr(),
-                (w.len() - 1) as i32,
-                &mut r,
-                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            y += 110;
+        if small {
+            let lines = [
+                "这是一段用于测试录屏清晰度的小号界面文字：截屏与录制工具应当保留细笔画与抗锯齿边缘。",
+                "The quick brown fox jumps over the lazy dog 0123456789 — crisp UI text needs enough bitrate.",
+                "设置中心 · 功能设置 · 录屏 · 鼠标穿透 · 帧率 20 · 编码器 software · 画质优先",
+                "中文标点：，。！？；：“”‘’（）【】《》——……  中英混排 RustShot v0.4.0 (H.264 High)",
+            ];
+            let mut y = 18;
+            let line_h = px + 12;
+            let mut k = 0usize;
+            while y + line_h <= H - 8 {
+                let line = lines[k % lines.len()];
+                let w = wide(line);
+                let mut r = RECT { left: 20, top: y, right: W - 12, bottom: y + line_h };
+                DrawTextW(
+                    hdc,
+                    w.as_ptr(),
+                    (w.len() - 1) as i32,
+                    &mut r,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                y += line_h;
+                k += 1;
+            }
+        } else {
+            let lines = ["你好，世界！Hello RustShot", "OCR 文字识别测试 2026"];
+            let mut y = 60;
+            for line in lines {
+                let w = wide(line);
+                let mut r = RECT { left: 48, top: y, right: W - 20, bottom: y + 90 };
+                DrawTextW(
+                    hdc,
+                    w.as_ptr(),
+                    (w.len() - 1) as i32,
+                    &mut r,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                y += 110;
+            }
         }
         SelectObject(hdc, old);
         DeleteObject(font as HGDIOBJ);

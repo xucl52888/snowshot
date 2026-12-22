@@ -3,7 +3,7 @@
 一个参考 [SnowAir](https://github.com/CM-idea/SnowAir) 的交互与取舍、用 **原生 Rust（无 WebView）** 实现的轻量截图工具。
 Windows 10 1809+ / 11 x64，单个 exe 约 **1.15 MB**，常驻托盘、F1 截图，也可作为命令行工具被宿主程序（如 Electron 的 Lightbox）直接调起。
 
-> 当前版本 0.4.0 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」+ M4「录屏（H.264 MP4，仅画面无声音）」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
+> 当前版本 0.4.1 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」+ M4「录屏（H.264 MP4，仅画面无声音；0.4.1 画质优化）」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
 
 ## 功能
 
@@ -35,7 +35,9 @@ Windows 10 1809+ / 11 x64，单个 exe 约 **1.15 MB**，常驻托盘、F1 截�
 
 **录屏（M4，仅画面无声音）**
 - 入口：框选后点工具条录屏按钮（摄像机图标）、托盘右键「录屏（选区后开始，无声音）」或 CLI `--record`（配 `--output` / `--fps` / `--duration`）
-- 录制流程：独立工作线程 GDI 抓屏（默认 20fps，可设 5–60）→ BT.709 有限范围 NV12 → Media Foundation `IMFSinkWriter` 编码 H.264 写入 MP4（自动尝试硬件编码器，失败回退软件编码）
+- 录制流程：独立工作线程 GDI 抓屏（默认 20fps，可设 5–60）→ BT.709 有限范围 NV12 → Media Foundation `IMFSinkWriter` 编码 H.264 写入 MP4
+- 编码设置：**H.264 High profile**（编码器不支持时回退 Main）+ **0.30 bit/像素/帧**目标码率（2–50 Mbps 限幅）+ **2 秒 GOP**；默认允许硬件编码器（`record_encoder: "auto"`），不可用时回退软件编码；`--encoder software` 可强制软件编码
+- 画质（0.4.1 优化）：旧版按 0.12 bpp 给码率，编码器起步阶段分配到的码率太少，**开头半秒的画面会严重发糊/马赛克**（实测文本靶图首帧 luma PSNR 仅 26.6 dB）；现提高到 0.30 bpp + High profile + 2s GOP 后首帧 45.2 dB、稳态 46.3 dB，开头即清晰。硬件编码器在 0.30 bpp 左右画质已达饱和，再抬码率只增体积不增画质
 - 控制条：红点闪烁 + 计时（有 `--duration` 时显示 `当前 / 上限`）+ ⏸/▶ 暂停继续 + ✓ 完成 + ✕ 取消；区域四周红色 4px 框线；`Enter` 完成、`Esc` 取消、右键取消；到时长上限自动保存
 - 恒帧率策略：抓屏落后时用上一帧补齐缺失的帧槽，视频时长与真实录制时间一致；暂停期间不计时也不编码
 - 输出：`--output` 指定路径（无扩展名也会按 MP4 写入），否则 `图片\RustShot\Record_时间戳.mp4`；托盘模式完成后弹气泡通知（路径/时长/大小）；取消时删除半成品文件；托盘退出时若正在录制会先取消并清理
@@ -44,7 +46,7 @@ Windows 10 1809+ / 11 x64，单个 exe 约 **1.15 MB**，常驻托盘、F1 截�
 ## 构建与测试
 
 ```bash
-cargo test                   # 50 个单测：几何 / 模型变换 / 撤销栈 / 配置 / CLI / 渲染导出 / 贴图缩放 / 滚动拼接 / OCR 文本整理 / 录屏 NV12 转换与时长格式化
+cargo test                   # 51 个单测：几何 / 模型变换 / 撤销栈 / 配置 / CLI / 渲染导出 / 贴图缩放 / 滚动拼接 / OCR 文本整理 / 录屏 NV12 转换、码率与时长格式化
 cargo build --release        # 产物：target/release/rustshot.exe
 cargo build --release --examples   # 冒烟驱动、测试靶程序与 MP4 解码校验工具
 ```
@@ -69,6 +71,7 @@ rustshot.exe [选项]
       --record            录屏（仅画面无声音，H.264 MP4）：交互框选后自动开始；Enter/✓ 结束，Esc/✕ 取消
       --fps <N>           录屏帧率（默认 20，范围 5–60）
       --duration <SEC>    录屏时长上限（秒，0 = 不限）；到点自动保存
+      --encoder <MODE>    录屏编码器：auto（默认，优先硬件编码器，画质更好）| software（强制软件编码）
       --mode <MODE>       region | fullscreen | primary | scroll | record
       --pin               完成后把图片贴到屏幕上；关闭贴图后进程才退出（--scroll 亦可配合）
   -h, --help / -V, --version
@@ -144,11 +147,13 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
   "copy_to_clipboard": true,
   "save_to_file": true,
   "text_size_px": 22.0,
-  "history_limit": 30
+  "history_limit": 30,
+  "record_encoder": "auto"
 }
 ```
 
 - `save_dir` 留空 = `%USERPROFILE%\Pictures\RustShot`；首次运行自动生成配置文件。
+- `record_encoder`：录屏编码器，`"auto"`（默认，允许使用硬件编码器，画质更好）或 `"software"`（强制 Microsoft 软件编码器，画质较低但兼容性最好）。
 - 仅想复制不落盘：`"save_to_file": false`（截图仍会存入 `history\` 供托盘「最近截图」复制）。
 - `history_limit`：历史条数上限，`0` 关闭历史；掉出列表且位于 `history\` 内的存档会被清理，用户目录里的原图不会被删。
 - 日志：`%APPDATA%\RustShot\rustshot.log`。
@@ -161,7 +166,7 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 | `src/cli.rs` | 命令行解析、帮助文本、退出码常量、进程级 `RunOptions`（复制/保存/输出/贴图/滚动/OCR） |
 | `src/overlay.rs` | 覆盖窗口会话：框选/调整、工具交互、线宽面板、标注跟随选区、文字子窗口、`CloseAction` 分发（完成/取消/滚动/OCR） |
 | `src/scroll.rs` | 长截图：纯逻辑 `Stitcher`（行纹理对齐、双向滚动、回滚去重、上限）+ 控制条/边框条窗口、定时抓屏、按键轮询、收尾投递 |
-| `src/record.rs` | 录屏：NV12 转换/位率/时长格式化纯函数 + Media Foundation `IMFSinkWriter` H.264/MP4 工作线程（恒帧率、补帧、暂停、取消）+ 控制条窗口与收尾（托盘通知 / 退出清理） |
+| `src/record.rs` | 录屏：NV12 转换/位率/时长格式化纯函数 + Media Foundation `IMFSinkWriter` H.264/MP4 工作线程（High profile、0.30 bpp、2s GOP、恒帧率、补帧、暂停、取消）+ 控制条窗口与收尾（托盘通知 / 退出清理） |
 | `src/ocr.rs` | OCR：WinRT `Windows.Media.Ocr` 识别（工作线程 MTA、语言选择、超限缩放、CJK 空格整理）、结果窗口、文本投递 |
 | `src/deliver.rs` | 共享投递：剪贴板 / 指定路径或默认目录 PNG / 历史 / 贴图 |
 | `src/pin.rs` | 贴图窗口：置顶无边框、拖动、滚轮缩放、× / 双击 / Esc 关闭、右键菜单（复制、另存为） |
@@ -175,6 +180,7 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 | `examples/drive_overlay.rs` | 冒烟驱动：向覆盖层/滚动控制条投递消息，按脚本完成框选、绘制、滚动、点击 ✓ 等 |
 | `examples/scroll_target.rs` / `ocr_target.rs` / `record_target.rs` | 测试靶窗口：确定性的可滚动长内容 / 大号中英文文字 / 动态彩色画面 |
 | `examples/png_crop.rs` / `png_probe.rs` | 调试小工具：裁剪 PNG、读取指定像素颜色（校验拼接结果） |
+| `examples/image_target.rs` / `png_psnr.rs` | 画质探针：把 PNG 1:1 显示为置顶窗口 / 计算两张 PNG 的 RGB与亮度 PSNR、梯度锐度（校验录屏编码质量） |
 | `examples/mp4_frame.rs` | 调试小工具：用 Media Foundation SourceReader 解码 MP4 指定帧存为 PNG（校验录屏） |
 
 ### 冒烟测试（无物理鼠标）
@@ -225,6 +231,7 @@ export APPDATA=%CD%\.smoke\appdata       # 隔离真实配置
 - OCR：依赖系统 OCR 语言包（缺失会提示并返回失败）；引擎对 `ll`/`II` 等易混字形可能误识别；结果窗口不支持缩放/另存（用「复制文本」或 CLI `--output`）
 - 文字仅单行；贴图仅整体缩放，无角点手柄 / 透明度 / 旋转；输出仅 PNG（`--output` 扩展名不会被转换）
 - 录屏：仅画面无声音；只能先框选区域录制（录全屏请把选区拖满整屏）；抓屏仍为 GDI（CPU 占用较高、HDR 屏偏色、不含硬件光标）；Windows N/KN 版默认没有 Media Foundation H.264 编码器，需安装 Media Feature Pack；录屏不进图片历史/贴图
+- 录屏画质：默认走硬件 H.264 编码器（画质优于 Microsoft 软件编码器；`--encoder software` / 无硬件编码器时画质明显偏低）；0.30 bpp 后硬件编码器画质饱和，再提高码率只增体积；H.264 4:2:0 色度采样会让彩色小字边缘略有损失；若屏幕上应用本身处于缩放/放大状态（文字被系统拉伸），录下来同样会糊，属于显示端问题
 - 无放大镜取色、二维码（后续继续）
 
 ## 后续可选方向

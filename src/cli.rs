@@ -35,6 +35,8 @@ pub struct CliOptions {
     pub fps: Option<u32>,
     /// Recording time limit in seconds; None = unlimited.
     pub duration: Option<u32>,
+    /// Recording encoder preference: "software" | "auto".
+    pub encoder: Option<String>,
     pub help: bool,
     pub version: bool,
 }
@@ -50,6 +52,7 @@ impl Default for CliOptions {
             ocr: false,
             fps: None,
             duration: None,
+            encoder: None,
             help: false,
             version: false,
         }
@@ -75,6 +78,8 @@ pub struct RunOptions {
     pub fps: Option<u32>,
     /// Recording time limit in seconds (0 = unlimited).
     pub record_secs: u32,
+    /// Recording encoder preference override ("software" | "auto").
+    pub encoder: Option<String>,
 }
 
 impl From<&CliOptions> for RunOptions {
@@ -90,6 +95,7 @@ impl From<&CliOptions> for RunOptions {
             record: o.mode == Mode::Record,
             fps: o.fps,
             record_secs: o.duration.unwrap_or(0),
+            encoder: o.encoder.clone(),
         }
     }
 }
@@ -113,6 +119,7 @@ pub fn usage() -> &'static str {
       --record            交互框选后开始录屏（H.264 MP4，仅画面无声音）；Enter/✓ 完成，Esc/✕ 取消
       --fps <N>           录屏帧率（默认 20，范围 5–60）
       --duration <SEC>    录屏时长上限（秒，0 = 不限）；到点自动保存
+      --encoder <MODE>    录屏编码器：auto（默认，优先使用硬件编码器，画质更好）| software（强制软件编码）
       --mode <MODE>       region | fullscreen | primary | scroll | record
       --ocr               文字识别：输出识别文本而非图片（配合 --output 写入 UTF-8 文本文件，
                           未指定 --output 时打印到标准输出）；由 Windows.Media.Ocr 提供
@@ -157,6 +164,14 @@ fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
     match args.get(*i) {
         Some(v) if !v.is_empty() => Ok(v.clone()),
         _ => Err(format!("{flag} 需要一个参数")),
+    }
+}
+
+fn parse_encoder(s: &str) -> Result<String, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "software" | "sw" => Ok("software".to_string()),
+        "auto" | "hardware" | "hw" => Ok("auto".to_string()),
+        _ => Err(format!("无效的编码器: {s}（可选 auto / software）")),
     }
 }
 
@@ -205,6 +220,10 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                 }
                 o.duration = Some(n);
             }
+            "--encoder" => {
+                let v = take_value(args, &mut i, "--encoder")?;
+                o.encoder = Some(parse_encoder(&v)?);
+            }
             _ => {
                 if let Some(v) = a.strip_prefix("--output=") {
                     if v.is_empty() {
@@ -230,6 +249,8 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                         return Err(format!("时长上限 3600 秒: {v}"));
                     }
                     o.duration = Some(n);
+                } else if let Some(v) = a.strip_prefix("--encoder=") {
+                    o.encoder = Some(parse_encoder(v)?);
                 } else {
                     return Err(format!("未知参数: {a}"));
                 }
@@ -273,6 +294,7 @@ mod tests {
                 record: false,
                 fps: None,
                 record_secs: 0,
+                encoder: None,
             }
         );
     }
@@ -359,6 +381,16 @@ mod tests {
         assert_eq!(o.fps, Some(30));
         assert_eq!(o.duration, Some(0));
         assert_eq!(RunOptions::from(&o).record_secs, 0);
+
+        // encoder preference
+        let o = p(&["--record", "--encoder", "auto"]).unwrap();
+        assert_eq!(o.encoder.as_deref(), Some("auto"));
+        assert_eq!(RunOptions::from(&o).encoder.as_deref(), Some("auto"));
+        let o = p(&["--record", "--encoder=hardware"]).unwrap();
+        assert_eq!(o.encoder.as_deref(), Some("auto"));
+        let o = p(&["--record", "--encoder", "sw"]).unwrap();
+        assert_eq!(o.encoder.as_deref(), Some("software"));
+        assert!(p(&["--encoder", "bogus"]).is_err());
 
         // bounds
         assert!(p(&["--fps", "4"]).is_err());
