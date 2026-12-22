@@ -4,6 +4,9 @@
 //!   main.rs     controller (hidden window): tray, global hotkey, CLI dispatch
 //!   cli.rs      command-line parsing, exit codes, process-wide run options
 //!   overlay.rs  full-screen overlay session (selection, annotations, toolbar)
+//!   scroll.rs   scrolling (long) screenshot: stitcher + floating control bar
+//!   ocr.rs      Windows.Media.Ocr recognition, result window, text delivery
+//!   deliver.rs  shared image delivery: clipboard / PNG / history / pin
 //!   pin.rs      pinned image windows (贴图): drag / zoom / copy / save-as
 //!   history.rs  recent captures index + tray submenu source
 //!   render.rs   tiny-skia drawing: annotations, mask, chrome, toolbar icons
@@ -18,12 +21,15 @@
 mod capture;
 mod cli;
 mod config;
+mod deliver;
 mod geom;
 mod history;
 mod model;
+mod ocr;
 mod overlay;
 mod pin;
 mod render;
+mod scroll;
 mod text;
 
 use std::cell::Cell;
@@ -65,14 +71,22 @@ const WM_TRIGGER: u32 = WM_APP + 11;
 const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
 const MENU_CAPTURE: usize = 1;
-const MENU_EXIT: usize = 2;
-const MENU_HISTORY_DIR: usize = 3;
+const MENU_SCROLL: usize = 2;
+const MENU_EXIT: usize = 3;
+const MENU_HISTORY_DIR: usize = 4;
 const MENU_HISTORY_BASE: usize = 100;
 const HISTORY_MENU_MAX: usize = 12;
 
 thread_local! {
     static CTRL_HWND: Cell<HWND> = const { Cell::new(null_mut()) };
     static TRAY_ON: Cell<bool> = const { Cell::new(false) };
+    static TRAY_SCROLL_REQ: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True once when the tray menu asked for a scrolling capture; consumed by the
+/// next overlay session so its selection hands over to `scroll::start`.
+pub fn take_tray_scroll_request() -> bool {
+    TRAY_SCROLL_REQ.with(|c| c.replace(false))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -125,7 +139,7 @@ pub fn log(msg: &str) {
     }
 }
 
-fn show_error(msg: &str) {
+pub fn show_error(msg: &str) {
     let title = wide("RustShot");
     let text = wide(msg);
     unsafe {
@@ -211,11 +225,12 @@ fn run_cli(args: &[String]) -> i32 {
                 code
             }
         }
-        cli::Mode::Region => {
+        cli::Mode::Region | cli::Mode::Scroll => {
+            // Scroll mode selects a region in the overlay, which then hands over
+            // to the scrolling capture session; both report through cli_finished().
             if !trigger_capture() {
                 return cli::EXIT_FAILED;
             }
-            // The overlay closes via cli_finished(), which posts WM_QUIT with the code.
             run_message_loop()
         }
     }
@@ -235,6 +250,31 @@ fn capture_once(scr: capture::Screen, cfg: &Config, opts: &cli::CliOptions) -> i
         return cli::EXIT_FAILED;
     };
     let (w, h) = (pix.width() as i32, pix.height() as i32);
+
+    if opts.ocr {
+        let run = cli::RunOptions::from(opts);
+        return match ocr::recognize(pix.data(), pix.width(), pix.height()) {
+            Ok(out) => {
+                let chars = out.text.chars().count();
+                log(&format!(
+                    "ocr ok lang={} lines={} chars={}",
+                    out.lang, out.lines, chars
+                ));
+                match ocr::deliver_text(&out.text, cfg, &run) {
+                    Ok(()) => cli::EXIT_OK,
+                    Err(e) => {
+                        report_error(&e);
+                        cli::EXIT_FAILED
+                    }
+                }
+            }
+            Err(e) => {
+                report_error(&e);
+                cli::EXIT_FAILED
+            }
+        };
+    }
+
     let mut ok = true;
 
     if opts.copy.unwrap_or(cfg.copy_to_clipboard) {
@@ -499,8 +539,10 @@ fn show_tray_menu(hwnd: HWND) {
             .map(|c| c.hotkey.clone())
             .unwrap_or_else(|| "F1".to_string());
         let item_capture = wide(&format!("截图  ({hotkey})"));
+        let item_scroll = wide("长截图（选区后滚动自动拼接）");
         let item_exit = wide("退出");
         AppendMenuW(hmenu, MF_STRING, MENU_CAPTURE, item_capture.as_ptr());
+        AppendMenuW(hmenu, MF_STRING, MENU_SCROLL, item_scroll.as_ptr());
 
         // ---- Recent captures submenu ----
         let entries = history::list();
@@ -546,6 +588,11 @@ fn show_tray_menu(hwnd: HWND) {
         DestroyMenu(hmenu);
         if cmd == MENU_CAPTURE {
             trigger_capture();
+        } else if cmd == MENU_SCROLL {
+            TRAY_SCROLL_REQ.with(|c| c.set(true));
+            if !trigger_capture() {
+                TRAY_SCROLL_REQ.with(|c| c.set(false));
+            }
         } else if cmd == MENU_EXIT {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         } else if cmd == MENU_HISTORY_DIR {

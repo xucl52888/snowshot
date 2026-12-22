@@ -16,6 +16,8 @@ pub enum Mode {
     Fullscreen,
     /// Non-interactive capture of the primary monitor.
     Primary,
+    /// Interactive box selection, then automatic scrolling capture.
+    Scroll,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +27,8 @@ pub struct CliOptions {
     pub copy: Option<bool>,
     pub save: Option<bool>,
     pub pin: bool,
+    /// Recognise text instead of exporting an image (combination with `--output` writes the text).
+    pub ocr: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -37,6 +41,7 @@ impl Default for CliOptions {
             copy: None,
             save: None,
             pin: false,
+            ocr: false,
             help: false,
             version: false,
         }
@@ -52,6 +57,10 @@ pub struct RunOptions {
     pub copy: Option<bool>,
     pub save: Option<bool>,
     pub pin: bool,
+    /// Selection should hand over to scrolling capture automatically.
+    pub scroll: bool,
+    /// Finish runs OCR instead of image delivery.
+    pub ocr: bool,
 }
 
 impl From<&CliOptions> for RunOptions {
@@ -62,6 +71,8 @@ impl From<&CliOptions> for RunOptions {
             copy: o.copy,
             save: o.save,
             pin: o.pin,
+            scroll: o.mode == Mode::Scroll,
+            ocr: o.ocr,
         }
     }
 }
@@ -81,7 +92,10 @@ pub fn usage() -> &'static str {
       --fullscreen        不弹覆盖层，直接截取整个虚拟桌面（所有显示器）
       --primary           不弹覆盖层，直接截取主显示器
       --region            交互框选（默认）
-      --mode <MODE>       region | fullscreen | primary
+      --scroll            交互框选后自动开始长截图（滚动拼接）；Enter/✓ 完成，Esc/✕ 取消
+      --mode <MODE>       region | fullscreen | primary | scroll
+      --ocr               文字识别：输出识别文本而非图片（配合 --output 写入 UTF-8 文本文件，
+                          未指定 --output 时打印到标准输出）；由 Windows.Media.Ocr 提供
       --pin               完成后把图片贴到屏幕上；关闭贴图后进程才退出
   -h, --help              显示本帮助
   -V, --version           显示版本号
@@ -112,6 +126,7 @@ fn parse_mode(s: &str) -> Option<Mode> {
         "region" => Some(Mode::Region),
         "fullscreen" | "full" | "all" => Some(Mode::Fullscreen),
         "primary" | "main" => Some(Mode::Primary),
+        "scroll" | "long" => Some(Mode::Scroll),
         _ => None,
     }
 }
@@ -145,10 +160,12 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             "--fullscreen" => o.mode = Mode::Fullscreen,
             "--primary" => o.mode = Mode::Primary,
             "--region" => o.mode = Mode::Region,
+            "--scroll" => o.mode = Mode::Scroll,
+            "--ocr" => o.ocr = true,
             "--pin" => o.pin = true,
             "--mode" => {
                 let v = take_value(args, &mut i, "--mode")?;
-                o.mode = parse_mode(&v).ok_or_else(|| format!("无效的模式: {v}（可选 region / fullscreen / primary）"))?;
+                o.mode = parse_mode(&v).ok_or_else(|| format!("无效的模式: {v}（可选 region / fullscreen / primary / scroll）"))?;
             }
             _ => {
                 if let Some(v) = a.strip_prefix("--output=") {
@@ -158,7 +175,7 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                     o.output = Some(PathBuf::from(v));
                 } else if let Some(v) = a.strip_prefix("--mode=") {
                     o.mode = parse_mode(v)
-                        .ok_or_else(|| format!("无效的模式: {v}（可选 region / fullscreen / primary）"))?;
+                        .ok_or_else(|| format!("无效的模式: {v}（可选 region / fullscreen / primary / scroll）"))?;
                 } else if let Some(v) = a.strip_prefix("--copy=") {
                     o.copy = Some(parse_bool(v).ok_or_else(|| format!("无效的布尔值: {v}"))?);
                 } else if let Some(v) = a.strip_prefix("--save=") {
@@ -193,7 +210,18 @@ mod tests {
         assert!(o.output.is_none());
         let run = RunOptions::from(&o);
         assert!(run.cli);
-        assert_eq!(run, RunOptions { cli: true, output: None, copy: None, save: None, pin: false });
+        assert_eq!(
+            run,
+            RunOptions {
+                cli: true,
+                output: None,
+                copy: None,
+                save: None,
+                pin: false,
+                scroll: false,
+                ocr: false,
+            }
+        );
     }
 
     #[test]
@@ -237,6 +265,28 @@ mod tests {
         assert!(p(&["--output="]).is_err());
         assert!(p(&["--copy=maybe"]).is_err());
         assert!(p(&["--save=2"]).is_ok() == false);
+    }
+
+    #[test]
+    fn scroll_and_ocr_flags() {
+        let o = p(&["--scroll", "--output", "long.png", "--no-copy"]).unwrap();
+        assert_eq!(o.mode, Mode::Scroll);
+        assert!(!o.ocr);
+        assert!(RunOptions::from(&o).scroll);
+        assert!(!RunOptions::from(&o).ocr);
+
+        let o = p(&["--mode=scroll"]).unwrap();
+        assert_eq!(o.mode, Mode::Scroll);
+
+        let o = p(&["--region", "--ocr", "--output", "t.txt", "--no-copy"]).unwrap();
+        assert!(o.ocr);
+        assert_eq!(o.mode, Mode::Region);
+        assert!(RunOptions::from(&o).ocr);
+        assert!(!RunOptions::from(&o).scroll);
+
+        let o = p(&["--fullscreen", "--ocr"]).unwrap();
+        assert!(o.ocr);
+        assert_eq!(o.mode, Mode::Fullscreen);
     }
 
     #[test]

@@ -4,7 +4,6 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::zeroed;
-use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
@@ -16,7 +15,6 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::capture;
 use crate::config::Config;
 use crate::geom::{hit_handle, move_rect_clamped, resize_rect, Handle, IRect};
 use crate::model::{
@@ -24,7 +22,6 @@ use crate::model::{
 };
 use crate::render::{self, BtnAction, Panel, Toolbar};
 use crate::text;
-use crate::{history, pin};
 
 const OVERLAY_CLASS: &str = "RustShotOverlay";
 const OVERLAY_TITLE: &str = "RustShot Overlay";
@@ -49,6 +46,15 @@ fn wide(s: &str) -> Vec<u16> {
 enum Stage {
     Select,
     Adjust,
+}
+
+/// What should happen after the overlay window closes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    None,
+    Finish,
+    Scroll(IRect),
+    Ocr(IRect),
 }
 
 enum Drag {
@@ -105,7 +111,9 @@ struct Session {
     edit: Option<TextEdit>,
     last_down: Option<(i32, i32, Instant)>,
     want_close: bool,
-    success: bool,
+    action: CloseAction,
+    /// Hand the selection straight over to scrolling capture once it is made.
+    auto_scroll: bool,
     errors: Vec<String>,
 }
 
@@ -191,7 +199,8 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         edit: None,
         last_down: None,
         want_close: false,
-        success: false,
+        action: CloseAction::None,
+        auto_scroll: crate::run_opts().scroll || crate::take_tray_scroll_request(),
         errors: Vec::new(),
     };
     SESSION.with(|c| *c.borrow_mut() = Some(session));
@@ -358,7 +367,9 @@ fn config_or_default() -> Config {
     crate::CONFIG.get().cloned().unwrap_or_default()
 }
 
-/// Complete the capture: export, clipboard / PNG / history and optionally pin.
+/// Complete the capture: export the selection and hand it to the shared
+/// delivery pipeline (clipboard / PNG / history / pin). When OCR mode is active
+/// the selection is routed to the OCR handler instead.
 /// Returns true when the overlay should close.
 fn finish(s: &mut Session, pin_after: bool) -> bool {
     if s.edit.is_some() {
@@ -370,66 +381,27 @@ fn finish(s: &mut Session, pin_after: bool) -> bool {
     if sel.w < 2 || sel.h < 2 {
         return false;
     }
+    let run = crate::run_opts();
+    if run.ocr {
+        s.action = CloseAction::Ocr(sel);
+        return true;
+    }
     let shapes: Vec<Shape> = effective_shapes(s).to_vec();
     let Some(out) = render::export_pixmap(&s.base, &sel, &shapes) else {
         s.errors.push("导出图片失败".into());
         return false;
     };
     let cfg = config_or_default();
-    let run = crate::run_opts();
-    let w = out.width() as i32;
-    let h = out.height() as i32;
-
-    if run.copy.unwrap_or(cfg.copy_to_clipboard) {
-        if capture::copy_rgba_to_clipboard(w, h, out.data()) {
-            crate::log(&format!("clipboard ok {}x{}", w, h));
-        } else {
-            s.errors.push("写入剪贴板失败".into());
-        }
-    }
-
-    if let Some(path) = run.output.clone() {
-        // Explicit --output: always write exactly there, never touch the default dir or history.
-        match capture::save_png_to(&out, &path) {
-            Ok(()) => crate::log(&format!("saved {}", path.display())),
-            Err(e) => s.errors.push(e),
-        }
-    } else {
-        let mut saved: Option<PathBuf> = None;
-        if run.save.unwrap_or(cfg.save_to_file) {
-            match capture::save_png(&out, &cfg.resolve_save_dir()) {
-                Ok(path) => {
-                    crate::log(&format!("saved {}", path.display()));
-                    saved = Some(path);
-                }
-                Err(e) => s.errors.push(e),
-            }
-        }
-        // History is a desktop feature; CLI hosts manage their own files.
-        if !run.cli && cfg.history_limit > 0 {
-            let hist_path = match saved {
-                Some(p) => Some(p),
-                None => match capture::save_png(&out, &history::history_dir()) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        s.errors.push(e);
-                        None
-                    }
-                },
-            };
-            if let Some(p) = hist_path {
-                history::record(&p, out.width(), out.height(), cfg.history_limit);
-            }
-        }
-    }
-
-    if pin_after || run.pin {
-        pin::open(out, s.ox + sel.x + 12, s.oy + sel.y + 12);
-    }
-
-    // Any failed requested output (clipboard / file) turns the run into a failure
-    // so CLI hosts get exit code 3 instead of a silent success.
-    s.success = s.errors.is_empty();
+    crate::deliver::deliver_image(
+        out,
+        &cfg,
+        &run,
+        pin_after,
+        s.ox + sel.x + 12,
+        s.oy + sel.y + 12,
+        &mut s.errors,
+    );
+    s.action = CloseAction::Finish;
     true
 }
 
@@ -879,6 +851,13 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
             let r = IRect::from_points(start.0, start.1, px, py);
             if r.w >= 6 && r.h >= 6 {
                 s.sel = Some(r);
+                if s.auto_scroll {
+                    // Scrolling capture / OCR auto-start: hand the selection over.
+                    s.auto_scroll = false;
+                    s.action = CloseAction::Scroll(r);
+                    s.want_close = true;
+                    return;
+                }
                 s.stage = Stage::Adjust;
                 s.store.clear();
                 s.current = None;
@@ -950,6 +929,20 @@ fn click_button(s: &mut Session, idx: usize) {
         BtnAction::Redo => {
             if s.store.redo() {
                 redraw(s);
+            }
+        }
+        BtnAction::Scroll => {
+            if let Some(sel) = s.sel {
+                s.size_open = false;
+                s.action = CloseAction::Scroll(sel);
+                s.want_close = true;
+            }
+        }
+        BtnAction::Ocr => {
+            if let Some(sel) = s.sel {
+                s.size_open = false;
+                s.action = CloseAction::Ocr(sel);
+                s.want_close = true;
             }
         }
         BtnAction::Pin => {
@@ -1154,21 +1147,50 @@ unsafe extern "system" fn overlay_wndproc(
                 crate::log(&format!("error: {e}"));
             }
             let run = crate::run_opts();
-            if !s.errors.is_empty() && !run.cli {
-                let msg = s.errors.join("\n");
-                let title = wide("RustShot");
-                let text = wide(&msg);
-                MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+            match s.action {
+                CloseAction::Scroll(sel) => {
+                    crate::log(&format!(
+                        "overlay -> scroll {}x{} at ({},{})",
+                        sel.w, sel.h, sel.x, sel.y
+                    ));
+                    crate::scroll::start(s.ox + sel.x, s.oy + sel.y, sel.w, sel.h);
+                }
+                CloseAction::Ocr(sel) => {
+                    let ir = tiny_skia::IntRect::from_ltrb(sel.x, sel.y, sel.right(), sel.bottom());
+                    match ir.and_then(|r| s.base.clone_rect(r)) {
+                        Some(crop) => {
+                            crate::log(&format!("overlay -> ocr {}x{}", sel.w, sel.h));
+                            crate::ocr::handle_selection(crop, s.ox + sel.x, s.oy + sel.y);
+                        }
+                        None => {
+                            crate::log("overlay -> ocr: crop failed");
+                            crate::cli_finished(crate::cli::EXIT_FAILED);
+                        }
+                    }
+                }
+                action => {
+                    if !s.errors.is_empty() && !run.cli {
+                        let msg = s.errors.join("\n");
+                        let title = wide("RustShot");
+                        let text = wide(&msg);
+                        MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+                    }
+                    let code = if !s.errors.is_empty() {
+                        crate::cli::EXIT_FAILED
+                    } else if action == CloseAction::Finish {
+                        crate::cli::EXIT_OK
+                    } else {
+                        crate::cli::EXIT_CANCELLED
+                    };
+                    crate::log(&format!(
+                        "overlay closed action={} errors={} code={}",
+                        if action == CloseAction::Finish { "finish" } else { "cancel" },
+                        s.errors.len(),
+                        code
+                    ));
+                    crate::cli_finished(code);
+                }
             }
-            let code = if s.success {
-                crate::cli::EXIT_OK
-            } else if !s.errors.is_empty() {
-                crate::cli::EXIT_FAILED
-            } else {
-                crate::cli::EXIT_CANCELLED
-            };
-            crate::log(&format!("overlay closed success={} code={}", s.success, code));
-            crate::cli_finished(code);
         } else {
             crate::log("overlay closed");
         }

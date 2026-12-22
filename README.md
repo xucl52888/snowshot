@@ -1,55 +1,68 @@
 # RustShot
 
 一个参考 [SnowAir](https://github.com/CM-idea/SnowAir) 的交互与取舍、用 **原生 Rust（无 WebView）** 实现的轻量截图工具。
-Windows 10 1809+ / 11 x64，单个 exe 约 **0.9 MB**，常驻托盘、F1 截图，也可作为命令行工具被宿主程序（如 Electron 的 Lightbox）直接调起。
+Windows 10 1809+ / 11 x64，单个 exe 约 **1.0 MB**，常驻托盘、F1 截图，也可作为命令行工具被宿主程序（如 Electron 的 Lightbox）直接调起。
 
-> 当前版本 0.2.0 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
+> 当前版本 0.3.0 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
 
 ## 功能
 
-**截图与标注（M1）**
+**截图与标注（M1 / M2）**
 - 全局热键（默认 `F1`）、托盘图标（左键截图 / 右键菜单）、二次启动 exe 等同按热键
 - 单实例（命名互斥体）；全屏冻结抓屏 + 框选（支持多显示器虚拟桌面、Per-Monitor-V2 高 DPI）
 - 选区：8 向手柄缩放、拖动移动、选区外重新框选；`SetCapture` 保证拖出窗口不丢事件
-- 标注工具（11 个）：选择/移动、矩形、椭圆、**直线**、箭头、画笔、**高亮荧光笔**、马赛克、文字（原生 EDIT 控件，支持中文 IME）、**序号**（1、2、3…自动递增）、**橡皮**（擦除整条标注）
-- **线宽面板**：工具条上的圆点按钮弹出 2 / 4 / 7 / 11 px 四档线宽（高亮、马赛克粗细也随之联动）
-- 6 色调色板、撤销 / 重做（`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 或工具条按钮；橡皮擦除、选区变换都可撤销）
+- 标注工具（11 个）：选择/移动、矩形、椭圆、**直线**、箭头、画笔、**高亮荧光笔**、马赛克、文字（原生 EDIT 控件，支持中文 IME）、**序号**（自动递增）、**橡皮**（擦除整条标注）
+- **线宽面板**：工具条上的圆点按钮弹出 2 / 4 / 7 / 11 px 四档线宽
+- 6 色调色板、撤销 / 重做（`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`；橡皮、选区变换都可撤销）
 - **标注跟随选区**：画完标注后再拖动 / 缩放选区，所有标注整体平移 / 等比缩放并作为一次撤销步骤提交
 - 完成：`Enter` / 双击选区 / `Ctrl+C` / 绿色 ✓ → 剪贴板（CF_DIB）+ PNG
 - 取消：`Esc` / 红色 ✕ / 右键 / 关闭窗口
+- **贴图**：工具条图钉按钮（或 `--pin`）把结果钉在屏幕上：拖动移动、滚轮缩放（0.1x–8x）、双击 / `Esc` / 右上角 × 关闭；右键菜单「复制图片 / 另存为... / 关闭」
+- **历史记录**：每次托盘截图记入 `%APPDATA%\RustShot\history.json`（默认 30 条）；托盘右键「最近截图」子菜单点击即复制回剪贴板，另有「打开历史文件夹」
 
-**贴图、历史（M2）**
-- **贴图**：工具条图钉按钮（或 `--pin`）把结果钉在屏幕上：拖动移动、滚轮缩放（0.1x–8x，围绕中心）、双击 / `Esc` / 右上角 × 关闭；右键菜单「复制图片 / 另存为... / 关闭」
-- **历史记录**：每次托盘截图都记入 `%APPDATA%\RustShot\history.json`（默认保留 30 条，`history_limit` 可调）；托盘右键「最近截图」子菜单点击即把该图复制回剪贴板，另有「打开历史文件夹」。仅复制不落盘的截图会存档到 `%APPDATA%\RustShot\history\`
-- **命令行模式**：`--output / --copy / --save / --fullscreen / --primary / --mode / --pin`，标准退出码，CLI 不进入托盘、不占用单实例互斥体、不写历史
+**长截图（M3，滚动拼接）**
+- 入口：托盘右键「长截图」、CLI `--scroll`，或框选后点工具条上的「长截图」按钮（向下箭头页面图标）
+- 框选目标区域后覆盖层收起，区域四周出现蓝色 4px 框线，下方悬浮控制条（不占用捕获区域）
+- 每 200ms 抓取一次区域，按行纹理把新帧与上一帧对齐：向下滚动在底部追加新行，向上滚动在顶部补行，**来回滚动经过已截区域不会重复拼接**；滚动过快（单次超过约 75% 区域高度）或画面缺少细节时提示并跳过，不会拼错
+- 结束：`Enter`、点击控制条 ✓、或达到高度上限（24000px / 160MB 预算）自动结束；`Esc`、✕、右键取消
+- 结果走统一投递：剪贴板 / PNG / 历史，并自动贴图预览（CLI 模式默认不贴图，加 `--pin` 才贴图并等待关闭）
+
+**OCR 文字识别（M3）**
+- 入口：框选后点工具条 OCR 按钮（取景框 + A 图标）、CLI `--ocr`（配合 `--region` / `--fullscreen` / `--primary`）
+- 引擎：系统内置 **Windows.Media.Ocr**（WinRT），无需外置模型或 DLL；优先使用用户语言列表，缺失时在已安装 OCR 语言中按简体中文 → 中文 → 英文选择
+- 识别区域取原始截图（不含标注），超过 10000px 自动缩放；中文词间多余空格自动去除
+- 托盘模式：弹出「OCR 识别结果」窗口（可编辑多行文本框、复制文本、拖动、`Esc` 关闭）；CLI 模式：识别文本写入 `--output`（UTF-8 文本文件）或打印到标准输出，`--copy` 时同时写入剪贴板
 
 ## 构建与测试
 
 ```bash
-cargo test                   # 34 个单测：几何 / 模型变换 / 撤销栈 / 配置 / CLI 解析 / 渲染导出 / 贴图缩放
+cargo test                   # 43 个单测：几何 / 模型变换 / 撤销栈 / 配置 / CLI / 渲染导出 / 贴图缩放 / 滚动拼接 / OCR 文本整理
 cargo build --release        # 产物：target/release/rustshot.exe
+cargo build --release --examples   # 冒烟驱动与测试靶程序
 ```
 
-依赖：`windows-sys`（Win32）、`tiny-skia`（2D 光栅化 + PNG 编解码）、`serde`/`serde_json`（配置与历史）。
+依赖：`windows-sys`（Win32）、`windows`（仅 WinRT OCR 几个接口）、`tiny-skia`（2D 光栅化 + PNG）、`serde`/`serde_json`。
 
 ## 命令行用法（供 Lightbox 等宿主调起）
 
 ```
 rustshot.exe [选项]
 
-  -o, --output <PATH>     把结果 PNG 写到指定路径（覆盖已有文件；不写入默认目录和历史）
+  -o, --output <PATH>     结果写到指定路径：图片模式为 PNG；--ocr 模式为 UTF-8 文本文件
       --copy[=BOOL]       完成后写入剪贴板（省略 BOOL 等于 true；默认取 config.json）
       --no-copy           完成后不写剪贴板
       --save / --no-save  是否保存到默认截图目录（默认取 config.json）；指定 --output 时忽略
       --fullscreen        不弹覆盖层，直接截取整个虚拟桌面（所有显示器）
       --primary           不弹覆盖层，直接截取主显示器
       --region            交互框选（默认）
-      --mode <MODE>       region | fullscreen | primary
-      --pin               完成后把图片贴到屏幕上；关闭贴图后进程才退出
+      --scroll            交互框选后自动开始长截图（滚动拼接）
+      --mode <MODE>       region | fullscreen | primary | scroll
+      --ocr               文字识别：输出识别文本而非图片（配合 --output 写文件，否则打印到 stdout）
+      --pin               完成后把图片贴到屏幕上；关闭贴图后进程才退出（--scroll 亦可配合）
   -h, --help / -V, --version
 ```
 
-**退出码**：`0` 成功 · `1` 参数错误 · `2` 用户取消（Esc / 右键 / ✕ / 关闭窗口） · `3` 抓屏、导出或写入失败。
+**退出码**：`0` 成功 · `1` 参数错误 · `2` 用户取消（Esc / 右键 / ✕ / 关闭窗口） · `3` 抓屏、识别、导出或写入失败。
 
 Electron（Lightbox）集成示例：
 
@@ -58,25 +71,36 @@ const exe = app.isPackaged
   ? path.join(process.resourcesPath, 'rustshot', 'rustshot.exe')
   : path.join(__dirname, '../vendor/rustshot/rustshot.exe');
 
-// 交互框选，结果直接落到宿主指定的临时文件；不碰剪贴板、不写历史
-const child = spawn(exe, ['--region', '--output', outPath, '--no-copy'], { windowsHide: true });
-child.on('exit', (code) => {
-  if (code === 0) addToLightbox(outPath);       // 成功
-  else if (code === 2) { /* 用户取消 */ }        // 取消
-  else { /* 3 = 失败 */ }
-});
+// 普通截图：交互框选 → 结果直接落到宿主指定的临时文件
+spawn(exe, ['--region', '--output', outPath, '--no-copy'], { windowsHide: true })
+  .on('exit', (code) => {
+    if (code === 0) addToLightbox(outPath);   // 成功
+    else if (code === 2) { /* 用户取消 */ }    // 取消
+    else { /* 3 = 失败 */ }
+  });
+
+// 长截图：用户框选区域后滚动目标窗口，点 ✓ / Enter 完成，进程立即退出
+spawn(exe, ['--scroll', '--output', longPng, '--no-copy'], { windowsHide: true });
+
+// 文字识别：框选文字区域后 Enter，识别文本写到 txt（或去掉 --output 读 stdout）
+spawn(exe, ['--region', '--ocr', '--output', textFile, '--no-copy'], { windowsHide: true });
+
+// 整屏 OCR：不弹界面，直接输出文本
+spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdout = 识别文本
 ```
 
-- 非交互截全屏：`rustshot.exe --fullscreen --output C:\tmp\shot.png --no-copy`（同步完成即退出）
-- 不需要交互界面、只要“钉在屏幕上给用户看”：`rustshot.exe --fullscreen --pin`（贴图关闭后退出 0）
-- 打包时把 exe 放到 `extraResources`（不要进 asar），宿主若改了 `config.json` 的 `save_to_file/copy_to_clipboard`，建议总是显式传 `--output` 与 `--copy=false` 以屏蔽全局配置影响
+- 非交互截全屏：`rustshot.exe --fullscreen --output C:\tmp\shot.png --no-copy`
+- 钉在屏幕上给用户看：`rustshot.exe --fullscreen --pin` 或 `rustshot.exe --scroll --pin`（贴图关闭后退出 0）
+- 打包时把 exe 放到 `extraResources`（不要进 asar）；宿主调用时建议总是显式传 `--output` 与 `--copy=false` 以屏蔽全局配置影响
+- OCR 依赖系统已安装 OCR 语言包（Windows 设置 → 时间和语言 → 语言和区域 → 语言选项 → 光学字符识别）；缺失时返回退出码 3 并在 stderr 说明
 
 ## 托盘模式使用
 
 1. 双击 `rustshot.exe`（无参数）→ 托盘出现图标并注册热键（无主窗口）。
 2. 按 `F1`、单击托盘图标，或再次运行 exe → 进入截图覆盖层。
 3. 拖出选区 → 工具条弹出 → 选工具绘制 → `Enter` 完成（剪贴板 + `图片\RustShot\Shot_时间戳.png` + 历史记录）。
-4. 退出：托盘右键 → 退出（会一并关闭贴图窗口）。
+4. 托盘右键 → 「长截图（选区后滚动自动拼接）」→ 框选滚动区域 → 滚动目标窗口 → ✓ / `Enter` 完成（结果保存、记入历史并自动贴图预览）。
+5. 退出：托盘右键 → 退出（会一并关闭贴图窗口）。
 
 | 操作 | 说明 |
 |---|---|
@@ -84,13 +108,13 @@ child.on('exit', (code) => {
 | 调整选区 | 选「选择」工具（默认）：拖边/角缩放，拖选区内部移动（标注跟随），双击选区内部=完成 |
 | 切换工具 | 点击工具条按钮（选中态高亮蓝色）：选择、矩形、椭圆、直线、箭头、画笔、高亮、马赛克、文字、序号、橡皮 |
 | 线宽 | 工具条上的圆点按钮 → 弹出面板选 2/4/7/11 px；点空白处或 `Esc` 收起 |
-| 序号 | 选「①」工具后在选区内单击，数字自动取当前最大值 +1（撤销后重放会复用编号） |
-| 橡皮 | 选橡皮工具后在标注上拖动，按从上到下命中顺序整条删除；每次删除可单独撤销 |
+| 序号 / 橡皮 | 序号单击放置（自动取最大编号 +1）；橡皮在标注上拖动整条删除，每次删除可单独撤销 |
 | 输入文字 | 选 `T` 工具 → 在选区内点击 → 输入 → `Enter` 提交 / `Esc` 取消本次输入 |
 | 撤销 / 重做 | `Ctrl+Z` / `Ctrl+Shift+Z` 或 `Ctrl+Y`，或工具条 ↶ ↷ |
-| 完成 | `Enter`、双击选区、`Ctrl+C`、✓ 按钮 |
+| 长截图 | 工具条「长截图」按钮：收起覆盖层进入滚动拼接；`Enter`/✓ 完成，`Esc`/✕/右键取消 |
+| 文字识别 | 工具条「OCR」按钮：识别选区文字并弹出结果窗口（复制文本 / 关闭） |
+| 完成 / 取消 | `Enter`、双击选区、`Ctrl+C`、✓ 按钮 / `Esc`、右键、✕ 按钮 |
 | 贴图 | 工具条图钉按钮：完成并钉在屏幕上 |
-| 取消 | `Esc`、右键、✕ 按钮 |
 
 > `F1` 若被其他软件（如 SnowAir）占用，日志会记录 `RegisterHotKey failed`；改 `config.json` 里的 `hotkey` 后重启即可（支持 `F1`–`F24`、单个字母、`PrintScreen`）。
 
@@ -116,57 +140,70 @@ child.on('exit', (code) => {
 
 | 文件 | 职责 |
 |---|---|
-| `src/main.rs` | 入口：DPI 感知、CLI/托盘分流、单实例互斥体、隐藏控制窗口、托盘与历史子菜单、全局热键、CLI 退出码 |
-| `src/cli.rs` | 命令行解析、帮助文本、退出码常量、进程级 `RunOptions`（覆盖复制/保存/输出路径/贴图） |
-| `src/overlay.rs` | 覆盖窗口会话：框选/调整状态机、新工具交互、线宽面板、标注跟随选区、文字子窗口、导出与收尾 |
-| `src/pin.rs` | 贴图窗口：置顶无边框弹窗、拖动、滚轮缩放、× / 双击 / Esc 关闭、右键菜单（复制、另存为对话框） |
+| `src/main.rs` | 入口：DPI 感知、CLI/托盘分流、单实例互斥体、控制窗口、托盘与历史子菜单、全局热键、CLI 退出码 |
+| `src/cli.rs` | 命令行解析、帮助文本、退出码常量、进程级 `RunOptions`（复制/保存/输出/贴图/滚动/OCR） |
+| `src/overlay.rs` | 覆盖窗口会话：框选/调整、工具交互、线宽面板、标注跟随选区、文字子窗口、`CloseAction` 分发（完成/取消/滚动/OCR） |
+| `src/scroll.rs` | 长截图：纯逻辑 `Stitcher`（行纹理对齐、双向滚动、回滚去重、上限）+ 控制条/边框条窗口、定时抓屏、按键轮询、收尾投递 |
+| `src/ocr.rs` | OCR：WinRT `Windows.Media.Ocr` 识别（工作线程 MTA、语言选择、超限缩放、CJK 空格整理）、结果窗口、文本投递 |
+| `src/deliver.rs` | 共享投递：剪贴板 / 指定路径或默认目录 PNG / 历史 / 贴图 |
+| `src/pin.rs` | 贴图窗口：置顶无边框、拖动、滚轮缩放、× / 双击 / Esc 关闭、右键菜单（复制、另存为） |
 | `src/history.rs` | `history.json` 读写、去重、上限裁剪、仅清理历史目录内存档 |
-| `src/render.rs` | tiny-skia 绘制：全部形状、马赛克、文字蒙版、序号圆牌、橡皮命中测试、遮罩/选区框/手柄、工具条与线宽面板及矢量图标、导出裁剪、贴图重采样 |
-| `src/capture.rs` | GDI `BitBlt` 抓屏、剪贴板 `CF_DIB` 写入、PNG 保存（默认目录 / 指定路径）、时间戳 |
+| `src/render.rs` | tiny-skia 绘制：全部形状、马赛克、文字蒙版、序号圆牌、橡皮命中测试、遮罩/选区框/手柄、工具条与线宽面板及矢量图标、导出裁剪、重采样 |
+| `src/capture.rs` | GDI `BitBlt` 抓屏、剪贴板 `CF_DIB` / `CF_UNICODETEXT`、PNG 保存、时间戳 |
 | `src/text.rs` | GDI `DrawTextW` 光栅化为 alpha 蒙版（中文字体回退、线程内缓存） |
 | `src/model.rs` | 形状数据模型（含 Line/Highlight/Number）、仿射变换、快照式 `ShapeStore` 撤销/重做 |
 | `src/geom.rs` | 纯几何：矩形规范化、包含、手柄命中、移动/缩放限幅 |
 | `src/config.rs` | 配置解析、默认值、容错与热键解析 |
-| `examples/drive_overlay.rs` | 冒烟驱动：向运行中的覆盖层投递消息，按命令脚本完成框选/画形状/擦除/宽高/移动选区/贴图/完成等 |
-| `examples/png_crop.rs` | 调试小工具：裁剪 PNG（验证截图用） |
+| `examples/drive_overlay.rs` | 冒烟驱动：向覆盖层/滚动控制条投递消息，按脚本完成框选、绘制、滚动、点击 ✓ 等 |
+| `examples/scroll_target.rs` / `ocr_target.rs` | 测试靶窗口：确定性的可滚动长内容 / 大号中英文文字 |
+| `examples/png_crop.rs` / `png_probe.rs` | 调试小工具：裁剪 PNG、读取指定像素颜色（校验拼接结果） |
 
 ### 冒烟测试（无物理鼠标）
 
 ```bash
-# 用独立 APPDATA 避免污染真实配置
-export APPDATA=%CD%\.smoke\appdata
+export APPDATA=%CD%\.smoke\appdata       # 隔离真实配置
 
-# 交互命令行模式：启动覆盖层，由驱动脚本框选 → 画图 → 文字 → Enter，进程以退出码结束
-.\target\release\rustshot.exe --region --output .smoke\out\a.png --no-copy &
-.\target\release\examples\drive_overlay.exe width:2 rect highlight number:700,600 text:你好 enter
-echo $LASTEXITCODE   # 0
+# 长截图：启动靶窗口 → CLI 滚动模式 → 驱动脚本框选、滚动 10 次、点 ✓
+.\target\release\examples\scroll_target.exe &
+.\target\release\rustshot.exe --scroll --output .smoke\out\long.png --no-copy &
+.\target\release\examples\drive_overlay.exe --sel 450,130,950,450 wait:600 vscroll:10 wait:600 scroll_done
 
-# 取消：驱动发 esc → 退出码 2
-# 驱动命令列表见 examples/drive_overlay.rs 顶部注释
+# OCR：文字靶窗口 → 框选 → Enter → 文本写入文件
+.\target\release\examples\ocr_target.exe &
+.\target\release\rustshot.exe --region --ocr --output .smoke\out\ocr.txt --no-copy &
+.\target\release\examples\drive_overlay.exe --sel 110,110,960,420 enter
 ```
 
-## 渲染管线说明
+驱动命令列表见 `examples/drive_overlay.rs` 顶部注释。
+
+## 渲染与拼接管线说明
 
 ```
-base(Pixmap 冻结桌面) ──copy──▶ frame
-frame: 画所有标注(含当前拖拽 / 选区变换预览) → 选区外压暗遮罩 → 选区框/手柄 → 工具条 → 线宽面板 → 顶部提示
-frame → to_bgra → StretchDIBits(hwnd DC) 呈现
-完成时: base.clone_rect(选区) + 标注平移重绘 → CF_DIB / save_png / history / 贴图
-```
+覆盖层: base(Pixmap 冻结桌面) ─copy─▶ frame
+        frame: 标注(含拖拽/选区变换预览) → 选区外压暗 → 选框/手柄 → 工具条 → 线宽面板 → 提示
+        frame → to_bgra → StretchDIBits(hwnd DC)
+完成:   base.clone_rect(选区) + 标注平移重绘 → deliver(剪贴板/PNG/历史/贴图)
 
-绘制标注先于遮罩，溢出选区的部分会被压暗，视觉上等同于被选区裁掉；导出时 `clone_rect` 做真正裁剪，坐标一对一像素对齐。
-拖拽移动/缩放选区期间，标注按 `(anchor, sx, sy, dx, dy)` 实时变换绘制在 `live_shapes` 中，松手时一次性提交到 `ShapeStore`。
+长截图: 每 200ms capture_screen(区域) → Stitcher.push_frame
+        灰度行纹理 → 与上一帧按 ±d 逐行 SAD 匹配（仅纹理行，avg diff ≤ 8）→ 最小偏移优先
+        d>0 内容上移：视口下移，超出画布底部的新行从新帧底部追加
+        d<0 内容下移：视口上移，超出画布顶部的新行从新帧顶部前置；回看已截区域不重复
+        无可靠匹配 → TooFast（保留上一帧，等用户放慢）；纹理不足 → Blank
+        结束: canvas(RGBA) → Pixmap → deliver(自动贴图预览)
+```
 
 ## 已知限制
 
 - 仅 Windows x64；抓屏用 GDI BitBlt，HDR 屏色彩可能偏差（后续换 DXGI Desktop Duplication / WGC）
 - 每帧全屏 CPU 重绘（高分辨率下拖拽约 20–40 ms 一帧，释放模式可用；后续做脏矩形 / GPU）
+- 长截图：只做垂直拼接（不支持水平长截图）；捕获区域被其他置顶窗口遮挡时会拼入遮挡内容；区域占满整屏高度时控制条会覆盖区域顶部一段；没有自动滚动驱动，需用户自己滚动目标窗口
+- OCR：依赖系统 OCR 语言包（缺失会提示并返回失败）；引擎对 `ll`/`II` 等易混字形可能误识别；结果窗口不支持缩放/另存（用「复制文本」或 CLI `--output`）
 - 文字仅单行；贴图仅整体缩放，无角点手柄 / 透明度 / 旋转；输出仅 PNG（`--output` 扩展名不会被转换）
-- 无长截图、录屏、OCR、取色/放大镜、二维码（计划 M3）
+- 无录屏、放大镜取色、二维码（后续继续）
 
-## 下一步（M3）
+## 后续可选方向
 
-- 长截图滚动拼接、OCR（WinRT 或 `lw_ppocr_c.dll` FFI）、放大镜取色、二维码、录屏（WGC + Media Foundation）
+- 录屏（WGC + Media Foundation）、放大镜与取色器、二维码识别、滚动自动驱动、窗口级截图（`--window`）
 
 ## 许可
 

@@ -582,6 +582,8 @@ pub enum BtnAction {
     Width(usize),
     Undo,
     Redo,
+    Scroll,
+    Ocr,
     Pin,
     Finish,
     Cancel,
@@ -623,7 +625,7 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
         + TB_GAP
         + 3 * TB_BTN // width, undo, redo
         + TB_GAP
-        + 3 * TB_BTN; // pin, finish, cancel
+        + 5 * TB_BTN; // scroll, ocr, pin, finish, cancel
     let pill_w = content_w + TB_PAD * 2;
 
     // Prefer below the selection; flip above when there is no room.
@@ -672,6 +674,8 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
     push(&mut buttons, TB_BTN, BtnAction::Undo, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Redo, &mut x);
     x += TB_GAP;
+    push(&mut buttons, TB_BTN, BtnAction::Scroll, &mut x);
+    push(&mut buttons, TB_BTN, BtnAction::Ocr, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Pin, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Finish, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Cancel, &mut x);
@@ -961,6 +965,48 @@ fn draw_icon(
             }
         }
         BtnAction::Width(_) => {}
+        BtnAction::Scroll => {
+            // tall page with a down arrow: scrolling / long screenshot
+            if let Some(r) = frect(cx - 6.5, cy - 8.0, 13.0, 16.0) {
+                let path = PathBuilder::from_rect(r);
+                let stroke = Stroke {
+                    width: 1.6,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pix.stroke_path(&path, &solid(fg), &stroke, Transform::identity(), None);
+            }
+            stroke_poly(pix, &[(cx, cy - 3.2), (cx, cy + 3.4)], false, 1.7, fg);
+            fill_poly(
+                pix,
+                &[(cx, cy + 5.6), (cx - 3.2, cy + 1.8), (cx + 3.2, cy + 1.8)],
+                fg,
+            );
+        }
+        BtnAction::Ocr => {
+            // scan corner brackets around the letter A
+            let c = 7.4_f32;
+            let l = 3.4_f32;
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let px = cx + sx * c;
+                let py = cy + sy * c;
+                stroke_poly(
+                    pix,
+                    &[(px - sx * l, py), (px, py), (px, py - sy * l)],
+                    false,
+                    1.4,
+                    fg,
+                );
+            }
+            stroke_poly(
+                pix,
+                &[(cx - 3.6, cy + 3.8), (cx, cy - 3.8), (cx + 3.6, cy + 3.8)],
+                false,
+                1.5,
+                fg,
+            );
+            stroke_poly(pix, &[(cx - 1.9, cy + 1.1), (cx + 1.9, cy + 1.1)], false, 1.4, fg);
+        }
         BtnAction::Pin => {
             // pushpin: head bar, tapered body, needle
             fill_round_rect(pix, cx - 6.0, cy - 7.0, 12.0, 2.4, 1.0, fg);
@@ -1030,6 +1076,29 @@ fn draw_history_icon(pix: &mut Pixmap, cx: f32, cy: f32, fg: [u8; 4], mirror: bo
     }
     // arrow head pointing left (towards the arc end)
     stroke_poly(pix, &[p(-1.0, -6.0), p(-5.6, -1.6), p(-0.4, 1.2)], false, 1.8, fg);
+}
+
+/// Reusable ✓ glyph (finish buttons, scroll bar).
+pub fn draw_check_icon(pix: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4], scale: f32) {
+    let s = scale;
+    stroke_poly(
+        pix,
+        &[
+            (cx - 6.0 * s, cy + 0.2 * s),
+            (cx - 1.8 * s, cy + 4.6 * s),
+            (cx + 6.2 * s, cy - 5.0 * s),
+        ],
+        false,
+        2.2 * s,
+        color,
+    );
+}
+
+/// Reusable ✕ glyph (cancel buttons, scroll bar).
+pub fn draw_cross_icon(pix: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4], scale: f32) {
+    let s = scale;
+    stroke_poly(pix, &[(cx - 5.0 * s, cy - 5.0 * s), (cx + 5.0 * s, cy + 5.0 * s)], false, 2.0 * s, color);
+    stroke_poly(pix, &[(cx + 5.0 * s, cy - 5.0 * s), (cx - 5.0 * s, cy + 5.0 * s)], false, 2.0 * s, color);
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,10 +1227,12 @@ mod tests {
 
         // Toolbar buttons cover every tool, colour, width, undo/redo, pin, finish, cancel.
         let kinds: Vec<BtnAction> = tb.buttons.iter().map(|b| b.action).collect();
-        assert_eq!(kinds.len(), Tool::ALL.len() + PALETTE.len() + 3 + 3);
+        assert_eq!(kinds.len(), Tool::ALL.len() + PALETTE.len() + 5 + 3);
         assert!(kinds.contains(&BtnAction::Finish));
         assert!(kinds.contains(&BtnAction::Cancel));
         assert!(kinds.contains(&BtnAction::Pin));
+        assert!(kinds.contains(&BtnAction::Scroll));
+        assert!(kinds.contains(&BtnAction::Ocr));
         assert!(kinds.contains(&BtnAction::WidthOpen));
         for t in Tool::ALL {
             assert!(kinds.contains(&BtnAction::Tool(t)), "missing {t:?}");

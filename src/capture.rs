@@ -11,7 +11,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::Memory::*;
-use windows_sys::Win32::System::Ole::CF_DIB;
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -175,6 +175,45 @@ pub fn copy_rgba_to_clipboard(w: i32, h: i32, rgba: &[u8]) -> bool {
 
         GlobalUnlock(hmem);
         let ok = !SetClipboardData(CF_DIB as u32, hmem).is_null();
+        if !ok {
+            GlobalFree(hmem);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Put UTF-16 text on the clipboard as CF_UNICODETEXT (OCR results, etc.).
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    unsafe {
+        let mut opened = false;
+        for _ in 0..15 {
+            if OpenClipboard(null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = units.len() * 2;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr as *mut u16, units.len());
+        GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_UNICODETEXT as u32, hmem).is_null();
         if !ok {
             GlobalFree(hmem);
         }

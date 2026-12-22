@@ -16,10 +16,13 @@
 //!   text:CONTENT                                     text tool + type + Enter
 //!   movesel:dx,dy                                    Select tool, drag selection by delta
 //!   resize:dx,dy                                     Select tool, drag SE handle by delta
+//!   scroll | ocr                                     click toolbar scroll / OCR button
 //!   pin                                              click toolbar pin button (finishes)
 //!   finish                                           click green ✓ (finishes)
 //!   enter | esc                                      keyboard finish / cancel
 //!   wait:ms                                          sleep
+//!   vscroll:<n>                                      post n WM_VSCROLL line-downs to RustShotScrollTarget
+//!   scroll_done | scroll_cancel                      click ✓ / ✕ on the scrolling capture bar
 
 use std::ptr::null;
 use std::thread::sleep;
@@ -40,7 +43,7 @@ const N_TOOLS: i32 = 11;
 const N_COLORS: i32 = 6;
 const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + N_COLORS * TB_COLOR_W + TB_GAP + 3 * TB_BTN
     + TB_GAP
-    + 3 * TB_BTN
+    + 5 * TB_BTN
     + TB_PAD * 2;
 const PANEL_W: i32 = 4 * 42 + 10;
 const PANEL_H: i32 = 40;
@@ -101,7 +104,8 @@ struct Layout {
 }
 
 impl Layout {
-    /// Toolbar button index → centre. Order: tools(0..10), colours(11..16), width(17), undo(18), redo(19), pin(20), finish(21), cancel(22).
+    /// Toolbar button index → centre. Order: tools(0..10), colours(11..16), width(17), undo(18), redo(19),
+    /// scroll(20), ocr(21), pin(22), finish(23), cancel(24).
     fn slot(&self, slot: i32) -> (i32, i32) {
         let mut x = self.pill_x + TB_PAD;
         if slot < N_TOOLS {
@@ -282,15 +286,51 @@ fn main() {
                     drag(h, x1, y1, x1 + dx, y1 + dy);
                     println!("selection resized SE by ({dx},{dy})");
                 }
-                "pin" => {
+                "scroll" => {
                     let (bx, by) = lay.slot(20);
+                    click(h, bx, by);
+                    println!("scroll clicked");
+                }
+                "ocr" => {
+                    let (bx, by) = lay.slot(21);
+                    click(h, bx, by);
+                    println!("ocr clicked");
+                }
+                "pin" => {
+                    let (bx, by) = lay.slot(22);
                     click(h, bx, by);
                     println!("pin clicked");
                 }
                 "finish" => {
-                    let (bx, by) = lay.slot(21);
+                    let (bx, by) = lay.slot(23);
                     click(h, bx, by);
                     println!("finish clicked");
+                }
+                "vscroll" => {
+                    let n: i32 = arg.unwrap().parse().unwrap();
+                    let cls = wide("RustShotScrollTarget");
+                    let target = FindWindowW(cls.as_ptr(), null());
+                    if target.is_null() {
+                        println!("scroll target window not found");
+                    } else {
+                        for _ in 0..n {
+                            PostMessageW(target, WM_VSCROLL, 1 /* SB_LINEDOWN */, 0);
+                            sleep(Duration::from_millis(260));
+                        }
+                        println!("vscroll x{n} posted");
+                    }
+                }
+                "scroll_done" | "scroll_cancel" => {
+                    let cls = wide("RustShotScrollBar");
+                    let bar = FindWindowW(cls.as_ptr(), null());
+                    if bar.is_null() {
+                        println!("scroll bar window not found");
+                    } else {
+                        // BAR_W = 452, BAR_H = 44: finish centre (388,22), cancel centre (428,22)
+                        let x = if name == "scroll_done" { 388 } else { 428 };
+                        click(bar, x, 22);
+                        println!("{name} clicked");
+                    }
                 }
                 "enter" => press(h, 0x0D),
                 "esc" => press(h, 0x1B),
