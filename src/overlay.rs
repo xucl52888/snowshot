@@ -55,6 +55,15 @@ enum CloseAction {
     Finish,
     Scroll(IRect),
     Ocr(IRect),
+    Record(IRect),
+}
+
+/// Hand-over requested as soon as the user finishes selecting a region.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoAction {
+    None,
+    Scroll,
+    Record,
 }
 
 enum Drag {
@@ -112,8 +121,8 @@ struct Session {
     last_down: Option<(i32, i32, Instant)>,
     want_close: bool,
     action: CloseAction,
-    /// Hand the selection straight over to scrolling capture once it is made.
-    auto_scroll: bool,
+    /// Hand the selection straight over to scrolling capture / recording once it is made.
+    auto_action: AutoAction,
     errors: Vec<String>,
 }
 
@@ -200,7 +209,20 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         last_down: None,
         want_close: false,
         action: CloseAction::None,
-        auto_scroll: crate::run_opts().scroll || crate::take_tray_scroll_request(),
+        auto_action: {
+            let run = crate::run_opts();
+            if run.scroll {
+                AutoAction::Scroll
+            } else if run.record {
+                AutoAction::Record
+            } else if crate::take_tray_scroll_request() {
+                AutoAction::Scroll
+            } else if crate::take_tray_record_request() {
+                AutoAction::Record
+            } else {
+                AutoAction::None
+            }
+        },
         errors: Vec::new(),
     };
     SESSION.with(|c| *c.borrow_mut() = Some(session));
@@ -851,10 +873,14 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
             let r = IRect::from_points(start.0, start.1, px, py);
             if r.w >= 6 && r.h >= 6 {
                 s.sel = Some(r);
-                if s.auto_scroll {
-                    // Scrolling capture / OCR auto-start: hand the selection over.
-                    s.auto_scroll = false;
-                    s.action = CloseAction::Scroll(r);
+                if s.auto_action != AutoAction::None {
+                    // Scroll capture / recording auto-start: hand the selection over.
+                    let act = std::mem::replace(&mut s.auto_action, AutoAction::None);
+                    s.action = match act {
+                        AutoAction::Scroll => CloseAction::Scroll(r),
+                        AutoAction::Record => CloseAction::Record(r),
+                        AutoAction::None => CloseAction::None,
+                    };
                     s.want_close = true;
                     return;
                 }
@@ -942,6 +968,13 @@ fn click_button(s: &mut Session, idx: usize) {
             if let Some(sel) = s.sel {
                 s.size_open = false;
                 s.action = CloseAction::Ocr(sel);
+                s.want_close = true;
+            }
+        }
+        BtnAction::Record => {
+            if let Some(sel) = s.sel {
+                s.size_open = false;
+                s.action = CloseAction::Record(sel);
                 s.want_close = true;
             }
         }
@@ -1154,6 +1187,13 @@ unsafe extern "system" fn overlay_wndproc(
                         sel.w, sel.h, sel.x, sel.y
                     ));
                     crate::scroll::start(s.ox + sel.x, s.oy + sel.y, sel.w, sel.h);
+                }
+                CloseAction::Record(sel) => {
+                    crate::log(&format!(
+                        "overlay -> record {}x{} at ({},{})",
+                        sel.w, sel.h, sel.x, sel.y
+                    ));
+                    crate::record::start(IRect::new(s.ox + sel.x, s.oy + sel.y, sel.w, sel.h));
                 }
                 CloseAction::Ocr(sel) => {
                     let ir = tiny_skia::IntRect::from_ltrb(sel.x, sel.y, sel.right(), sel.bottom());

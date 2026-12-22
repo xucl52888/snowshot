@@ -1,9 +1,9 @@
 # RustShot
 
 一个参考 [SnowAir](https://github.com/CM-idea/SnowAir) 的交互与取舍、用 **原生 Rust（无 WebView）** 实现的轻量截图工具。
-Windows 10 1809+ / 11 x64，单个 exe 约 **1.0 MB**，常驻托盘、F1 截图，也可作为命令行工具被宿主程序（如 Electron 的 Lightbox）直接调起。
+Windows 10 1809+ / 11 x64，单个 exe 约 **1.15 MB**，常驻托盘、F1 截图，也可作为命令行工具被宿主程序（如 Electron 的 Lightbox）直接调起。
 
-> 当前版本 0.3.0 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
+> 当前版本 0.4.0 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」+ M4「录屏（H.264 MP4，仅画面无声音）」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
 
 ## 功能
 
@@ -33,15 +33,23 @@ Windows 10 1809+ / 11 x64，单个 exe 约 **1.0 MB**，常驻托盘、F1 截图
 - 识别区域取原始截图（不含标注），超过 10000px 自动缩放；中文词间多余空格自动去除
 - 托盘模式：弹出「OCR 识别结果」窗口（可编辑多行文本框、复制文本、拖动、`Esc` 关闭）；CLI 模式：识别文本写入 `--output`（UTF-8 文本文件）或打印到标准输出，`--copy` 时同时写入剪贴板
 
+**录屏（M4，仅画面无声音）**
+- 入口：框选后点工具条录屏按钮（摄像机图标）、托盘右键「录屏（选区后开始，无声音）」或 CLI `--record`（配 `--output` / `--fps` / `--duration`）
+- 录制流程：独立工作线程 GDI 抓屏（默认 20fps，可设 5–60）→ BT.709 有限范围 NV12 → Media Foundation `IMFSinkWriter` 编码 H.264 写入 MP4（自动尝试硬件编码器，失败回退软件编码）
+- 控制条：红点闪烁 + 计时（有 `--duration` 时显示 `当前 / 上限`）+ ⏸/▶ 暂停继续 + ✓ 完成 + ✕ 取消；区域四周红色 4px 框线；`Enter` 完成、`Esc` 取消、右键取消；到时长上限自动保存
+- 恒帧率策略：抓屏落后时用上一帧补齐缺失的帧槽，视频时长与真实录制时间一致；暂停期间不计时也不编码
+- 输出：`--output` 指定路径（无扩展名也会按 MP4 写入），否则 `图片\RustShot\Record_时间戳.mp4`；托盘模式完成后弹气泡通知（路径/时长/大小）；取消时删除半成品文件；托盘退出时若正在录制会先取消并清理
+- 不写图片历史、不进贴图；`--scroll` / `--record` 均无交互界面叠加到捕获区域（控制条默认放在区域外侧）
+
 ## 构建与测试
 
 ```bash
-cargo test                   # 43 个单测：几何 / 模型变换 / 撤销栈 / 配置 / CLI / 渲染导出 / 贴图缩放 / 滚动拼接 / OCR 文本整理
+cargo test                   # 50 个单测：几何 / 模型变换 / 撤销栈 / 配置 / CLI / 渲染导出 / 贴图缩放 / 滚动拼接 / OCR 文本整理 / 录屏 NV12 转换与时长格式化
 cargo build --release        # 产物：target/release/rustshot.exe
-cargo build --release --examples   # 冒烟驱动与测试靶程序
+cargo build --release --examples   # 冒烟驱动、测试靶程序与 MP4 解码校验工具
 ```
 
-依赖：`windows-sys`（Win32）、`windows`（仅 WinRT OCR 几个接口）、`tiny-skia`（2D 光栅化 + PNG）、`serde`/`serde_json`。
+依赖：`windows-sys`（Win32）、`windows`（WinRT OCR + Media Foundation H.264/MP4 编码与解码校验）、`tiny-skia`（2D 光栅化 + PNG）、`serde`/`serde_json`。
 
 ## 命令行用法（供 Lightbox 等宿主调起）
 
@@ -58,6 +66,10 @@ rustshot.exe [选项]
       --scroll            交互框选后自动开始长截图（滚动拼接）
       --mode <MODE>       region | fullscreen | primary | scroll
       --ocr               文字识别：输出识别文本而非图片（配合 --output 写文件，否则打印到 stdout）
+      --record            录屏（仅画面无声音，H.264 MP4）：交互框选后自动开始；Enter/✓ 结束，Esc/✕ 取消
+      --fps <N>           录屏帧率（默认 20，范围 5–60）
+      --duration <SEC>    录屏时长上限（秒，0 = 不限）；到点自动保存
+      --mode <MODE>       region | fullscreen | primary | scroll | record
       --pin               完成后把图片贴到屏幕上；关闭贴图后进程才退出（--scroll 亦可配合）
   -h, --help / -V, --version
 ```
@@ -82,6 +94,9 @@ spawn(exe, ['--region', '--output', outPath, '--no-copy'], { windowsHide: true }
 // 长截图：用户框选区域后滚动目标窗口，点 ✓ / Enter 完成，进程立即退出
 spawn(exe, ['--scroll', '--output', longPng, '--no-copy'], { windowsHide: true });
 
+// 录屏（无声音）：框选区域后开始录制，点 ✓ / Enter 结束，MP4 直接落到 out.mp4
+spawn(exe, ['--record', '--output', outMp4, '--fps', '20', '--duration', '30'], { windowsHide: true });
+
 // 文字识别：框选文字区域后 Enter，识别文本写到 txt（或去掉 --output 读 stdout）
 spawn(exe, ['--region', '--ocr', '--output', textFile, '--no-copy'], { windowsHide: true });
 
@@ -100,7 +115,8 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 2. 按 `F1`、单击托盘图标，或再次运行 exe → 进入截图覆盖层。
 3. 拖出选区 → 工具条弹出 → 选工具绘制 → `Enter` 完成（剪贴板 + `图片\RustShot\Shot_时间戳.png` + 历史记录）。
 4. 托盘右键 → 「长截图（选区后滚动自动拼接）」→ 框选滚动区域 → 滚动目标窗口 → ✓ / `Enter` 完成（结果保存、记入历史并自动贴图预览）。
-5. 退出：托盘右键 → 退出（会一并关闭贴图窗口）。
+5. 托盘右键 → 「录屏（选区后开始，无声音）」→ 框选区域 → 录制中可暂停/继续 → ✓ / `Enter` 完成（保存 MP4 并弹托盘通知）；✕ / `Esc` 取消并删除文件。
+6. 退出：托盘右键 → 退出（会一并关闭贴图窗口；若正在录制会先取消并清理临时文件）。
 
 | 操作 | 说明 |
 |---|---|
@@ -113,6 +129,7 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 | 撤销 / 重做 | `Ctrl+Z` / `Ctrl+Shift+Z` 或 `Ctrl+Y`，或工具条 ↶ ↷ |
 | 长截图 | 工具条「长截图」按钮：收起覆盖层进入滚动拼接；`Enter`/✓ 完成，`Esc`/✕/右键取消 |
 | 文字识别 | 工具条「OCR」按钮：识别选区文字并弹出结果窗口（复制文本 / 关闭） |
+| 录屏 | 工具条「录屏」按钮：收起覆盖层开始录制；`Enter`/✓ 保存，`Esc`/✕/右键取消；控制条可暂停/继续 |
 | 完成 / 取消 | `Enter`、双击选区、`Ctrl+C`、✓ 按钮 / `Esc`、右键、✕ 按钮 |
 | 贴图 | 工具条图钉按钮：完成并钉在屏幕上 |
 
@@ -144,6 +161,7 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 | `src/cli.rs` | 命令行解析、帮助文本、退出码常量、进程级 `RunOptions`（复制/保存/输出/贴图/滚动/OCR） |
 | `src/overlay.rs` | 覆盖窗口会话：框选/调整、工具交互、线宽面板、标注跟随选区、文字子窗口、`CloseAction` 分发（完成/取消/滚动/OCR） |
 | `src/scroll.rs` | 长截图：纯逻辑 `Stitcher`（行纹理对齐、双向滚动、回滚去重、上限）+ 控制条/边框条窗口、定时抓屏、按键轮询、收尾投递 |
+| `src/record.rs` | 录屏：NV12 转换/位率/时长格式化纯函数 + Media Foundation `IMFSinkWriter` H.264/MP4 工作线程（恒帧率、补帧、暂停、取消）+ 控制条窗口与收尾（托盘通知 / 退出清理） |
 | `src/ocr.rs` | OCR：WinRT `Windows.Media.Ocr` 识别（工作线程 MTA、语言选择、超限缩放、CJK 空格整理）、结果窗口、文本投递 |
 | `src/deliver.rs` | 共享投递：剪贴板 / 指定路径或默认目录 PNG / 历史 / 贴图 |
 | `src/pin.rs` | 贴图窗口：置顶无边框、拖动、滚轮缩放、× / 双击 / Esc 关闭、右键菜单（复制、另存为） |
@@ -155,8 +173,9 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 | `src/geom.rs` | 纯几何：矩形规范化、包含、手柄命中、移动/缩放限幅 |
 | `src/config.rs` | 配置解析、默认值、容错与热键解析 |
 | `examples/drive_overlay.rs` | 冒烟驱动：向覆盖层/滚动控制条投递消息，按脚本完成框选、绘制、滚动、点击 ✓ 等 |
-| `examples/scroll_target.rs` / `ocr_target.rs` | 测试靶窗口：确定性的可滚动长内容 / 大号中英文文字 |
+| `examples/scroll_target.rs` / `ocr_target.rs` / `record_target.rs` | 测试靶窗口：确定性的可滚动长内容 / 大号中英文文字 / 动态彩色画面 |
 | `examples/png_crop.rs` / `png_probe.rs` | 调试小工具：裁剪 PNG、读取指定像素颜色（校验拼接结果） |
+| `examples/mp4_frame.rs` | 调试小工具：用 Media Foundation SourceReader 解码 MP4 指定帧存为 PNG（校验录屏） |
 
 ### 冒烟测试（无物理鼠标）
 
@@ -172,6 +191,12 @@ export APPDATA=%CD%\.smoke\appdata       # 隔离真实配置
 .\target\release\examples\ocr_target.exe &
 .\target\release\rustshot.exe --region --ocr --output .smoke\out\ocr.txt --no-copy &
 .\target\release\examples\drive_overlay.exe --sel 110,110,960,420 enter
+
+# 录屏：动态靶窗口 → 框选 → 录 2 秒自动停 → 解码校验一帧
+.\target\release\examples\record_target.exe &
+.\target\release\rustshot.exe --record --output .smoke\out\rec.mp4 --fps 15 --duration 2 &
+.\target\release\examples\drive_overlay.exe --sel 450,130,950,430 record wait:3400
+.\target\release\examples\mp4_frame.exe .smoke\out\rec.mp4 .smoke\out\frame0.png 0
 ```
 
 驱动命令列表见 `examples/drive_overlay.rs` 顶部注释。
@@ -199,11 +224,12 @@ export APPDATA=%CD%\.smoke\appdata       # 隔离真实配置
 - 长截图：只做垂直拼接（不支持水平长截图）；捕获区域被其他置顶窗口遮挡时会拼入遮挡内容；区域占满整屏高度时控制条会覆盖区域顶部一段；没有自动滚动驱动，需用户自己滚动目标窗口
 - OCR：依赖系统 OCR 语言包（缺失会提示并返回失败）；引擎对 `ll`/`II` 等易混字形可能误识别；结果窗口不支持缩放/另存（用「复制文本」或 CLI `--output`）
 - 文字仅单行；贴图仅整体缩放，无角点手柄 / 透明度 / 旋转；输出仅 PNG（`--output` 扩展名不会被转换）
-- 无录屏、放大镜取色、二维码（后续继续）
+- 录屏：仅画面无声音；只能先框选区域录制（录全屏请把选区拖满整屏）；抓屏仍为 GDI（CPU 占用较高、HDR 屏偏色、不含硬件光标）；Windows N/KN 版默认没有 Media Foundation H.264 编码器，需安装 Media Feature Pack；录屏不进图片历史/贴图
+- 无放大镜取色、二维码（后续继续）
 
 ## 后续可选方向
 
-- 录屏（WGC + Media Foundation）、放大镜与取色器、二维码识别、滚动自动驱动、窗口级截图（`--window`）
+- 录屏增强：WGC/D3D11 抓帧（光标、窗口/显示器级）、系统声/麦克风、全屏一键录制；放大镜与取色器、二维码识别、滚动自动驱动、窗口级截图（`--window`）
 
 ## 许可
 

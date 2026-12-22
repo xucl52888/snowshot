@@ -16,13 +16,14 @@
 //!   text:CONTENT                                     text tool + type + Enter
 //!   movesel:dx,dy                                    Select tool, drag selection by delta
 //!   resize:dx,dy                                     Select tool, drag SE handle by delta
-//!   scroll | ocr                                     click toolbar scroll / OCR button
+//!   scroll | ocr | record                            click toolbar scroll / OCR / record button
 //!   pin                                              click toolbar pin button (finishes)
 //!   finish                                           click green ✓ (finishes)
 //!   enter | esc                                      keyboard finish / cancel
 //!   wait:ms                                          sleep
 //!   vscroll:<n>                                      post n WM_VSCROLL line-downs to RustShotScrollTarget
 //!   scroll_done | scroll_cancel                      click ✓ / ✕ on the scrolling capture bar
+//!   record_done | record_cancel | record_pause       click ✓ / ✕ / ⏸ on the recording bar
 
 use std::ptr::null;
 use std::thread::sleep;
@@ -43,7 +44,7 @@ const N_TOOLS: i32 = 11;
 const N_COLORS: i32 = 6;
 const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + N_COLORS * TB_COLOR_W + TB_GAP + 3 * TB_BTN
     + TB_GAP
-    + 5 * TB_BTN
+    + 6 * TB_BTN
     + TB_PAD * 2;
 const PANEL_W: i32 = 4 * 42 + 10;
 const PANEL_H: i32 = 40;
@@ -105,7 +106,7 @@ struct Layout {
 
 impl Layout {
     /// Toolbar button index → centre. Order: tools(0..10), colours(11..16), width(17), undo(18), redo(19),
-    /// scroll(20), ocr(21), pin(22), finish(23), cancel(24).
+    /// scroll(20), ocr(21), record(22), pin(23), finish(24), cancel(25).
     fn slot(&self, slot: i32) -> (i32, i32) {
         let mut x = self.pill_x + TB_PAD;
         if slot < N_TOOLS {
@@ -296,13 +297,18 @@ fn main() {
                     click(h, bx, by);
                     println!("ocr clicked");
                 }
-                "pin" => {
+                "record" => {
                     let (bx, by) = lay.slot(22);
+                    click(h, bx, by);
+                    println!("record clicked");
+                }
+                "pin" => {
+                    let (bx, by) = lay.slot(23);
                     click(h, bx, by);
                     println!("pin clicked");
                 }
                 "finish" => {
-                    let (bx, by) = lay.slot(23);
+                    let (bx, by) = lay.slot(24);
                     click(h, bx, by);
                     println!("finish clicked");
                 }
@@ -318,6 +324,22 @@ fn main() {
                             sleep(Duration::from_millis(260));
                         }
                         println!("vscroll x{n} posted");
+                    }
+                }
+                "record_done" | "record_cancel" | "record_pause" => {
+                    let cls = wide("RustShotRecordBar");
+                    let bar = FindWindowW(cls.as_ptr(), null());
+                    if bar.is_null() {
+                        println!("record bar window not found");
+                    } else {
+                        // BAR_W = 480, BAR_H = 44: pause (376,22), finish (416,22), cancel (456,22)
+                        let x = match name {
+                            "record_done" => 416,
+                            "record_cancel" => 456,
+                            _ => 376,
+                        };
+                        click(bar, x, 22);
+                        println!("{name} clicked");
                     }
                 }
                 "scroll_done" | "scroll_cancel" => {

@@ -584,6 +584,7 @@ pub enum BtnAction {
     Redo,
     Scroll,
     Ocr,
+    Record,
     Pin,
     Finish,
     Cancel,
@@ -625,7 +626,7 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
         + TB_GAP
         + 3 * TB_BTN // width, undo, redo
         + TB_GAP
-        + 5 * TB_BTN; // scroll, ocr, pin, finish, cancel
+        + 6 * TB_BTN; // scroll, ocr, record, pin, finish, cancel
     let pill_w = content_w + TB_PAD * 2;
 
     // Prefer below the selection; flip above when there is no room.
@@ -676,6 +677,7 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
     x += TB_GAP;
     push(&mut buttons, TB_BTN, BtnAction::Scroll, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Ocr, &mut x);
+    push(&mut buttons, TB_BTN, BtnAction::Record, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Pin, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Finish, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Cancel, &mut x);
@@ -1007,6 +1009,20 @@ fn draw_icon(
             );
             stroke_poly(pix, &[(cx - 1.9, cy + 1.1), (cx + 1.9, cy + 1.1)], false, 1.4, fg);
         }
+        BtnAction::Record => {
+            // video camera: rounded body + lens wedge
+            fill_round_rect(pix, cx - 8.5, cy - 5.0, 12.5, 10.0, 2.2, fg);
+            fill_poly(
+                pix,
+                &[
+                    (cx + 4.8, cy - 1.8),
+                    (cx + 8.8, cy - 4.4),
+                    (cx + 8.8, cy + 4.4),
+                    (cx + 4.8, cy + 1.8),
+                ],
+                fg,
+            );
+        }
         BtnAction::Pin => {
             // pushpin: head bar, tapered body, needle
             fill_round_rect(pix, cx - 6.0, cy - 7.0, 12.0, 2.4, 1.0, fg);
@@ -1076,6 +1092,27 @@ fn draw_history_icon(pix: &mut Pixmap, cx: f32, cy: f32, fg: [u8; 4], mirror: bo
     }
     // arrow head pointing left (towards the arc end)
     stroke_poly(pix, &[p(-1.0, -6.0), p(-5.6, -1.6), p(-0.4, 1.2)], false, 1.8, fg);
+}
+
+/// Reusable pause glyph (two bars) for recording controls.
+pub fn draw_pause_icon(pix: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4], scale: f32) {
+    let s = scale;
+    fill_round_rect(pix, cx - 5.4 * s, cy - 5.0 * s, 3.8 * s, 10.0 * s, 1.2 * s, color);
+    fill_round_rect(pix, cx + 1.6 * s, cy - 5.0 * s, 3.8 * s, 10.0 * s, 1.2 * s, color);
+}
+
+/// Reusable play glyph (triangle) for recording controls.
+pub fn draw_play_icon(pix: &mut Pixmap, cx: f32, cy: f32, color: [u8; 4], scale: f32) {
+    let s = scale;
+    fill_poly(
+        pix,
+        &[
+            (cx - 3.6 * s, cy - 5.6 * s),
+            (cx + 5.6 * s, cy),
+            (cx - 3.6 * s, cy + 5.6 * s),
+        ],
+        color,
+    );
 }
 
 /// Reusable ✓ glyph (finish buttons, scroll bar).
@@ -1227,12 +1264,13 @@ mod tests {
 
         // Toolbar buttons cover every tool, colour, width, undo/redo, pin, finish, cancel.
         let kinds: Vec<BtnAction> = tb.buttons.iter().map(|b| b.action).collect();
-        assert_eq!(kinds.len(), Tool::ALL.len() + PALETTE.len() + 5 + 3);
+        assert_eq!(kinds.len(), Tool::ALL.len() + PALETTE.len() + 6 + 3);
         assert!(kinds.contains(&BtnAction::Finish));
         assert!(kinds.contains(&BtnAction::Cancel));
         assert!(kinds.contains(&BtnAction::Pin));
         assert!(kinds.contains(&BtnAction::Scroll));
         assert!(kinds.contains(&BtnAction::Ocr));
+        assert!(kinds.contains(&BtnAction::Record));
         assert!(kinds.contains(&BtnAction::WidthOpen));
         for t in Tool::ALL {
             assert!(kinds.contains(&BtnAction::Tool(t)), "missing {t:?}");

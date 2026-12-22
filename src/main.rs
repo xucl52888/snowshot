@@ -5,6 +5,7 @@
 //!   cli.rs      command-line parsing, exit codes, process-wide run options
 //!   overlay.rs  full-screen overlay session (selection, annotations, toolbar)
 //!   scroll.rs   scrolling (long) screenshot: stitcher + floating control bar
+//!   record.rs   screen recording (video only): GDI capture + Media Foundation H.264/MP4
 //!   ocr.rs      Windows.Media.Ocr recognition, result window, text delivery
 //!   deliver.rs  shared image delivery: clipboard / PNG / history / pin
 //!   pin.rs      pinned image windows (贴图): drag / zoom / copy / save-as
@@ -28,6 +29,7 @@ mod model;
 mod ocr;
 mod overlay;
 mod pin;
+mod record;
 mod render;
 mod scroll;
 mod text;
@@ -50,8 +52,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -72,8 +74,9 @@ const HOTKEY_ID: i32 = 1;
 const TRAY_ID: u32 = 1;
 const MENU_CAPTURE: usize = 1;
 const MENU_SCROLL: usize = 2;
-const MENU_EXIT: usize = 3;
-const MENU_HISTORY_DIR: usize = 4;
+const MENU_RECORD: usize = 3;
+const MENU_EXIT: usize = 4;
+const MENU_HISTORY_DIR: usize = 5;
 const MENU_HISTORY_BASE: usize = 100;
 const HISTORY_MENU_MAX: usize = 12;
 
@@ -81,6 +84,13 @@ thread_local! {
     static CTRL_HWND: Cell<HWND> = const { Cell::new(null_mut()) };
     static TRAY_ON: Cell<bool> = const { Cell::new(false) };
     static TRAY_SCROLL_REQ: Cell<bool> = const { Cell::new(false) };
+    static TRAY_RECORD_REQ: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True once when the tray menu asked for screen recording; consumed by the
+/// next overlay session so its selection hands over to `record::start`.
+pub fn take_tray_record_request() -> bool {
+    TRAY_RECORD_REQ.with(|c| c.replace(false))
 }
 
 /// True once when the tray menu asked for a scrolling capture; consumed by the
@@ -225,9 +235,9 @@ fn run_cli(args: &[String]) -> i32 {
                 code
             }
         }
-        cli::Mode::Region | cli::Mode::Scroll => {
-            // Scroll mode selects a region in the overlay, which then hands over
-            // to the scrolling capture session; both report through cli_finished().
+        cli::Mode::Region | cli::Mode::Scroll | cli::Mode::Record => {
+            // Scroll / record modes select a region in the overlay, which then hands
+            // over to the scrolling capture / recorder session; both report through cli_finished().
             if !trigger_capture() {
                 return cli::EXIT_FAILED;
             }
@@ -528,6 +538,33 @@ fn copy_history_to_clipboard(path: &str) {
     }
 }
 
+/// Show a tray balloon notification (ignored when the tray icon is not active,
+/// e.g. CLI runs). Text is truncated to the NOTIFYICONDATAW limits.
+pub fn tray_notify(title: &str, text: &str) {
+    if !TRAY_ON.with(|t| t.get()) {
+        return;
+    }
+    unsafe {
+        let hwnd = CTRL_HWND.with(|c| c.get());
+        if hwnd.is_null() {
+            return;
+        }
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ID;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        for (i, u) in title.encode_utf16().take(63).enumerate() {
+            nid.szInfoTitle[i] = u;
+        }
+        for (i, u) in text.encode_utf16().take(255).enumerate() {
+            nid.szInfo[i] = u;
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 fn show_tray_menu(hwnd: HWND) {
     unsafe {
         let hmenu = CreatePopupMenu();
@@ -540,9 +577,11 @@ fn show_tray_menu(hwnd: HWND) {
             .unwrap_or_else(|| "F1".to_string());
         let item_capture = wide(&format!("截图  ({hotkey})"));
         let item_scroll = wide("长截图（选区后滚动自动拼接）");
+        let item_record = wide("录屏（选区后开始，无声音）");
         let item_exit = wide("退出");
         AppendMenuW(hmenu, MF_STRING, MENU_CAPTURE, item_capture.as_ptr());
         AppendMenuW(hmenu, MF_STRING, MENU_SCROLL, item_scroll.as_ptr());
+        AppendMenuW(hmenu, MF_STRING, MENU_RECORD, item_record.as_ptr());
 
         // ---- Recent captures submenu ----
         let entries = history::list();
@@ -593,6 +632,11 @@ fn show_tray_menu(hwnd: HWND) {
             if !trigger_capture() {
                 TRAY_SCROLL_REQ.with(|c| c.set(false));
             }
+        } else if cmd == MENU_RECORD {
+            TRAY_RECORD_REQ.with(|c| c.set(true));
+            if !trigger_capture() {
+                TRAY_RECORD_REQ.with(|c| c.set(false));
+            }
         } else if cmd == MENU_EXIT {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         } else if cmd == MENU_HISTORY_DIR {
@@ -632,6 +676,7 @@ unsafe extern "system" fn ctrl_wndproc(
             0
         }
         WM_CLOSE => {
+            record::shutdown();
             pin::close_all();
             tray_remove();
             UnregisterHotKey(hwnd, HOTKEY_ID);

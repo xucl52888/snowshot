@@ -18,6 +18,8 @@ pub enum Mode {
     Primary,
     /// Interactive box selection, then automatic scrolling capture.
     Scroll,
+    /// Interactive box selection, then screen recording to MP4 (video only).
+    Record,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +31,10 @@ pub struct CliOptions {
     pub pin: bool,
     /// Recognise text instead of exporting an image (combination with `--output` writes the text).
     pub ocr: bool,
+    /// Recording frame rate (fps); None = default.
+    pub fps: Option<u32>,
+    /// Recording time limit in seconds; None = unlimited.
+    pub duration: Option<u32>,
     pub help: bool,
     pub version: bool,
 }
@@ -42,6 +48,8 @@ impl Default for CliOptions {
             save: None,
             pin: false,
             ocr: false,
+            fps: None,
+            duration: None,
             help: false,
             version: false,
         }
@@ -61,6 +69,12 @@ pub struct RunOptions {
     pub scroll: bool,
     /// Finish runs OCR instead of image delivery.
     pub ocr: bool,
+    /// Recording: selection hands over to the screen recorder.
+    pub record: bool,
+    /// Recording frame rate override.
+    pub fps: Option<u32>,
+    /// Recording time limit in seconds (0 = unlimited).
+    pub record_secs: u32,
 }
 
 impl From<&CliOptions> for RunOptions {
@@ -73,6 +87,9 @@ impl From<&CliOptions> for RunOptions {
             pin: o.pin,
             scroll: o.mode == Mode::Scroll,
             ocr: o.ocr,
+            record: o.mode == Mode::Record,
+            fps: o.fps,
+            record_secs: o.duration.unwrap_or(0),
         }
     }
 }
@@ -93,7 +110,10 @@ pub fn usage() -> &'static str {
       --primary           不弹覆盖层，直接截取主显示器
       --region            交互框选（默认）
       --scroll            交互框选后自动开始长截图（滚动拼接）；Enter/✓ 完成，Esc/✕ 取消
-      --mode <MODE>       region | fullscreen | primary | scroll
+      --record            交互框选后开始录屏（H.264 MP4，仅画面无声音）；Enter/✓ 完成，Esc/✕ 取消
+      --fps <N>           录屏帧率（默认 20，范围 5–60）
+      --duration <SEC>    录屏时长上限（秒，0 = 不限）；到点自动保存
+      --mode <MODE>       region | fullscreen | primary | scroll | record
       --ocr               文字识别：输出识别文本而非图片（配合 --output 写入 UTF-8 文本文件，
                           未指定 --output 时打印到标准输出）；由 Windows.Media.Ocr 提供
       --pin               完成后把图片贴到屏幕上；关闭贴图后进程才退出
@@ -127,6 +147,7 @@ fn parse_mode(s: &str) -> Option<Mode> {
         "fullscreen" | "full" | "all" => Some(Mode::Fullscreen),
         "primary" | "main" => Some(Mode::Primary),
         "scroll" | "long" => Some(Mode::Scroll),
+        "record" | "video" => Some(Mode::Record),
         _ => None,
     }
 }
@@ -161,11 +182,28 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             "--primary" => o.mode = Mode::Primary,
             "--region" => o.mode = Mode::Region,
             "--scroll" => o.mode = Mode::Scroll,
+            "--record" => o.mode = Mode::Record,
             "--ocr" => o.ocr = true,
             "--pin" => o.pin = true,
             "--mode" => {
                 let v = take_value(args, &mut i, "--mode")?;
                 o.mode = parse_mode(&v).ok_or_else(|| format!("无效的模式: {v}（可选 region / fullscreen / primary / scroll）"))?;
+            }
+            "--fps" => {
+                let v = take_value(args, &mut i, "--fps")?;
+                let n: u32 = v.parse().map_err(|_| format!("无效的帧率: {v}"))?;
+                if !(5..=60).contains(&n) {
+                    return Err(format!("帧率需在 5–60 之间: {v}"));
+                }
+                o.fps = Some(n);
+            }
+            "--duration" => {
+                let v = take_value(args, &mut i, "--duration")?;
+                let n: u32 = v.parse().map_err(|_| format!("无效的时长（秒）: {v}"))?;
+                if n > 3600 {
+                    return Err(format!("时长上限 3600 秒: {v}"));
+                }
+                o.duration = Some(n);
             }
             _ => {
                 if let Some(v) = a.strip_prefix("--output=") {
@@ -180,6 +218,18 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                     o.copy = Some(parse_bool(v).ok_or_else(|| format!("无效的布尔值: {v}"))?);
                 } else if let Some(v) = a.strip_prefix("--save=") {
                     o.save = Some(parse_bool(v).ok_or_else(|| format!("无效的布尔值: {v}"))?);
+                } else if let Some(v) = a.strip_prefix("--fps=") {
+                    let n: u32 = v.parse().map_err(|_| format!("无效的帧率: {v}"))?;
+                    if !(5..=60).contains(&n) {
+                        return Err(format!("帧率需在 5–60 之间: {v}"));
+                    }
+                    o.fps = Some(n);
+                } else if let Some(v) = a.strip_prefix("--duration=") {
+                    let n: u32 = v.parse().map_err(|_| format!("无效的时长（秒）: {v}"))?;
+                    if n > 3600 {
+                        return Err(format!("时长上限 3600 秒: {v}"));
+                    }
+                    o.duration = Some(n);
                 } else {
                     return Err(format!("未知参数: {a}"));
                 }
@@ -220,6 +270,9 @@ mod tests {
                 pin: false,
                 scroll: false,
                 ocr: false,
+                record: false,
+                fps: None,
+                record_secs: 0,
             }
         );
     }
@@ -287,6 +340,31 @@ mod tests {
         let o = p(&["--fullscreen", "--ocr"]).unwrap();
         assert!(o.ocr);
         assert_eq!(o.mode, Mode::Fullscreen);
+    }
+
+    #[test]
+    fn record_flags() {
+        let o = p(&["--record", "--output", "a.mp4", "--fps", "15", "--duration", "10"]).unwrap();
+        assert_eq!(o.mode, Mode::Record);
+        assert_eq!(o.fps, Some(15));
+        assert_eq!(o.duration, Some(10));
+        let run = RunOptions::from(&o);
+        assert!(run.record);
+        assert!(!run.scroll);
+        assert_eq!(run.fps, Some(15));
+        assert_eq!(run.record_secs, 10);
+
+        let o = p(&["--mode=record", "--fps=30", "--duration=0"]).unwrap();
+        assert_eq!(o.mode, Mode::Record);
+        assert_eq!(o.fps, Some(30));
+        assert_eq!(o.duration, Some(0));
+        assert_eq!(RunOptions::from(&o).record_secs, 0);
+
+        // bounds
+        assert!(p(&["--fps", "4"]).is_err());
+        assert!(p(&["--fps", "61"]).is_err());
+        assert!(p(&["--fps", "abc"]).is_err());
+        assert!(p(&["--duration", "9999"]).is_err());
     }
 
     #[test]
