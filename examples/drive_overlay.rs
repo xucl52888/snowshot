@@ -21,7 +21,7 @@
 //!   finish                                           click green ✓ (finishes)
 //!   enter | esc                                      keyboard finish / cancel
 //!   wait:ms                                          sleep
-//!   vscroll:<n>                                      post n WM_VSCROLL line-downs to RustShotScrollTarget
+//!   vscroll:<n>[,ms]                                 post n WM_VSCROLL line-downs (260 ms apart by default)
 //!   scroll_done | scroll_cancel                      click ✓ / ✕ on the scrolling capture bar
 //!   record_done | record_cancel | record_pause       click ✓ / ✕ / ⏸ on the recording bar
 
@@ -313,17 +313,24 @@ fn main() {
                     println!("finish clicked");
                 }
                 "vscroll" => {
-                    let n: i32 = arg.unwrap().parse().unwrap();
+                    // vscroll:<n> posts one line-down every 260 ms (the default
+                    // leisurely pace); vscroll:<n>,<ms> overrides the interval.
+                    let raw = arg.unwrap();
+                    let (n, ms) = match raw.split_once(',') {
+                        Some((a, b)) => (a.parse::<i32>().unwrap(), b.parse::<u64>().unwrap()),
+                        None => (raw.parse::<i32>().unwrap(), 260),
+                    };
                     let cls = wide("RustShotScrollTarget");
                     let target = FindWindowW(cls.as_ptr(), null());
                     if target.is_null() {
                         println!("scroll target window not found");
                     } else {
-                        for _ in 0..n {
-                            PostMessageW(target, WM_VSCROLL, 1 /* SB_LINEDOWN */, 0);
-                            sleep(Duration::from_millis(260));
+                        let code = if n >= 0 { 1 /* SB_LINEDOWN */ } else { 0 /* SB_LINEUP */ };
+                        for _ in 0..n.abs() {
+                            PostMessageW(target, WM_VSCROLL, code, 0);
+                            sleep(Duration::from_millis(ms));
                         }
-                        println!("vscroll x{n} posted");
+                        println!("vscroll x{n} every {ms}ms posted");
                     }
                 }
                 "record_done" | "record_cancel" | "record_pause" => {

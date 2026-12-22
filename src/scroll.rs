@@ -26,20 +26,28 @@ use crate::geom::IRect;
 use crate::render;
 use crate::text;
 
-pub const TICK_MS: u32 = 200;
+pub const TICK_MS: u32 = 50;
 const BAR_W: i32 = 452;
 const BAR_H: i32 = 44;
 const EDGE: i32 = 4;
 const TIMER_ID: usize = 1;
 const MAX_FAILS: u32 = 12;
-const MAX_CANVAS_BYTES: usize = 160 * 1024 * 1024;
-const MAX_CANVAS_H: usize = 24000;
+const MAX_CANVAS_BYTES: usize = 192 * 1024 * 1024;
+const MAX_CANVAS_H: usize = 36000;
 
 const BAR_CLASS: &str = "RustShotScrollBar";
 const EDGE_CLASS: &str = "RustShotScrollEdge";
 
 // ---------------------------------------------------------------------------
 // Stitcher (pure logic, unit-tested)
+//
+// The matching core follows the same ideas as SnowAir's LongMatch: frames are
+// sampled into compact luminance/colour profiles, only pixels that actually
+// changed between consecutive frames vote, static top/bottom bands (sticky
+// headers, footers, scrollbars) are ignored, and a frame's landing position is
+// decided against the already stitched canvas (not only against the previous
+// frame) with a uniqueness check.  Growing the canvas overwrites a small
+// overlap strip with the newest pixels so seams disappear.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,112 +69,546 @@ pub enum FrameResult {
     Full,
 }
 
-/// Maximum average per-pixel luminance difference for two rows to be considered
-/// a match. Real screen frames of the same content are near-identical; anything
-/// above this is treated as a different scroll position.
-const MATCH_MAX_DIFF: f32 = 8.0;
-/// Margin used to prefer the smallest scroll offset among near-equal scores.
-const TIE_EPS: f32 = 0.35;
+/// Grey-level difference treated as "same content".
+const MATCH_TOL: i32 = 6;
+/// Max fraction of mismatching changed pixels for a shift to be accepted.
+const ACCEPT_BAD: f64 = 0.55;
+/// Second-best must be worse by this margin to be unambiguous.
+const SECOND_GAP: f64 = 0.12;
+/// Shifts larger than this fraction of the viewport are not used as a
+/// prediction (they may still be recovered via the canvas).
+const TRUSTED_PCT: usize = 75;
+/// Search range for adjacent-frame shift estimation.
+const SEARCH_PCT: usize = 80;
+const MIN_OVERLAP_ROWS: usize = 24;
+/// Luma tolerance when matching a frame against the stitched canvas.
+const ANCHOR_TOL: i32 = 12;
+const PLACE_BAD_CAP: f64 = 0.55;
+const PLACE_GAP: f64 = 0.06;
+const TIE_EPS: f64 = 0.02;
+const TIE_SPAN: i64 = 40;
+/// Consecutive frames that clearly moved but could not be placed before we
+/// append them geometrically (page-down jumps).
+const RELOCALIZE: u32 = 10;
 
-#[inline]
-fn luma(p: &[u8]) -> u8 {
-    ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8
+fn sample_cols(w: usize) -> (usize, usize) {
+    let mut cols = (w / 3).clamp(32, 320);
+    if cols > w {
+        cols = w;
+    }
+    let step = (w / cols).max(1);
+    (cols, step)
 }
 
-fn collect_gray(frame: &[u8], w: usize, out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(w * (frame.len() / (w * 4).max(1)));
-    for px in frame.chunks_exact(4) {
-        out.push(luma(px));
-    }
+#[derive(Clone, Default)]
+struct FrameProfile {
+    cols: usize,
+    /// Sampled luminance, `cols * h`.
+    lum: Vec<u8>,
+    /// Sampled colour, `cols * h * 3` (r, g, b).
+    rgb: Vec<u8>,
+    /// 1 where this sample changed compared with the previous frame.
+    mask: Vec<u8>,
+    /// Number of changed samples per row.
+    row_mask: Vec<u32>,
 }
 
-/// Horizontal sampling step (keeps matching fast on wide regions).
-fn col_step(w: usize) -> usize {
-    if w >= 480 {
-        (w / 240).max(2)
-    } else {
-        2
-    }
-}
-
-/// Per-row texture: sum of |gray(x) - gray(x-step)|. Flat rows are ignored when
-/// aligning frames so blank areas cannot produce false matches.
-fn row_textures(gray: &[u8], w: usize, h: usize, step: usize) -> Vec<u32> {
-    let mut tex = vec![0u32; h];
-    if w <= step {
-        return tex;
-    }
-    for y in 0..h {
-        let row = &gray[y * w..(y + 1) * w];
-        let mut sum = 0u32;
-        let mut x = step;
-        while x < w {
-            sum += (row[x] as i32 - row[x - step] as i32).unsigned_abs();
-            x += step;
+impl FrameProfile {
+    fn build(frame: &[u8], w: usize, h: usize) -> Self {
+        let (cols, step_x) = sample_cols(w);
+        let mut lum = vec![0u8; cols * h];
+        let mut rgb = vec![0u8; cols * h * 3];
+        for y in 0..h {
+            let row = &frame[y * w * 4..(y + 1) * w * 4];
+            for c in 0..cols {
+                let mut x = c * step_x + step_x / 2;
+                if x >= w {
+                    x = w - 1;
+                }
+                let p = &row[x * 4..x * 4 + 3];
+                let i = y * cols + c;
+                lum[i] = ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8;
+                rgb[i * 3] = p[0];
+                rgb[i * 3 + 1] = p[1];
+                rgb[i * 3 + 2] = p[2];
+            }
         }
-        tex[y] = sum;
+        Self {
+            cols,
+            lum,
+            rgb,
+            mask: vec![0u8; cols * h],
+            row_mask: vec![0u32; h],
+        }
     }
-    tex
+
+    fn same_as(&self, o: &FrameProfile) -> bool {
+        self.cols == o.cols && self.lum == o.lum && self.rgb == o.rgb
+    }
+
+    fn mark_changed(&mut self, prev: &FrameProfile) {
+        let n = self.lum.len();
+        let h = self.row_mask.len();
+        if prev.cols != self.cols || prev.lum.len() != n {
+            self.mask.fill(1);
+            for r in 0..h {
+                self.row_mask[r] = self.cols as u32;
+            }
+            return;
+        }
+        let cols = self.cols;
+        for r in 0..h {
+            let base = r * cols;
+            let mut cnt = 0u32;
+            for c in 0..cols {
+                let i = base + c;
+                let dl = (self.lum[i] as i32 - prev.lum[i] as i32).abs();
+                let j = i * 3;
+                let dr = (self.rgb[j] as i32 - prev.rgb[j] as i32).abs()
+                    + (self.rgb[j + 1] as i32 - prev.rgb[j + 1] as i32).abs()
+                    + (self.rgb[j + 2] as i32 - prev.rgb[j + 2] as i32).abs();
+                let m = if dl > 4 || dr > 12 { 1u8 } else { 0u8 };
+                self.mask[i] = m;
+                cnt += m as u32;
+            }
+            self.row_mask[r] = cnt;
+        }
+    }
+
+    /// Rows that contain horizontal detail (luma range >= 12).
+    fn textured_rows(&self, h: usize) -> usize {
+        let cols = self.cols;
+        if cols < 2 {
+            return 0;
+        }
+        let mut count = 0usize;
+        for y in 0..h {
+            let row = &self.lum[y * cols..(y + 1) * cols];
+            let mut mn = 255u8;
+            let mut mx = 0u8;
+            for &v in row {
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            if mx - mn >= 12 {
+                count += 1;
+            }
+        }
+        count
+    }
 }
 
-/// Sum of absolute luminance differences between `a` (row at `ya`) and `b` (row at `yb`),
-/// sampling every `step` columns starting at `step`.
-#[inline]
-fn row_sad(a: &[u8], ya: usize, b: &[u8], yb: usize, w: usize, step: usize) -> u64 {
-    let ra = &a[ya * w..(ya + 1) * w];
-    let rb = &b[yb * w..(yb + 1) * w];
-    let mut sum = 0u64;
-    let mut x = step;
-    while x < w {
-        sum += (ra[x] as i32 - rb[x] as i32).unsigned_abs() as u64;
-        x += step;
+/// Rows identical to the previous frame at the top or bottom, ignoring the
+/// 1px window border and the right-hand scrollbar strip (they repaint on their
+/// own and would otherwise look like "changed content").
+fn identical_edge_run(a: &[u8], b: &[u8], w: usize, h: usize, from_bottom: bool) -> usize {
+    if w < 8 || h < 4 {
+        return 0;
     }
-    sum
+    let right_ignore = (w / 40).clamp(16, 40);
+    let x0 = 1usize;
+    let x1 = (x0 + 8).max(w.saturating_sub(right_ignore)).min(w);
+    if x1 <= x0 {
+        return 0;
+    }
+    let row_bytes = w * 4;
+    let mut run = 0usize;
+    for i in 0..h {
+        let y = if from_bottom { h - 1 - i } else { i };
+        let a0 = y * row_bytes + x0 * 4;
+        let a1 = y * row_bytes + x1 * 4;
+        if a[a0..a1] != b[a0..a1] {
+            break;
+        }
+        run += 1;
+    }
+    run
 }
 
-fn sample_count(w: usize, step: usize) -> usize {
-    if w <= step {
-        0
-    } else {
-        (w - step - 1) / step + 1
+/// Is a static band at the top/bottom a real sticky bar (has texture and the
+/// content directly inside it really changed), rather than empty margin?
+fn edge_is_bar(cur: &FrameProfile, h: usize, cols: usize, run: usize, from_top: bool) -> bool {
+    if run < 6 || run >= h * 9 / 10 {
+        return false;
     }
+    let step = (run / 8).max(1);
+    let mut tex = 0.0f64;
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < run {
+        let y = if from_top { i } else { h - 1 - i };
+        let row = &cur.lum[y * cols..(y + 1) * cols];
+        let mut mn = 255u8;
+        let mut mx = 0u8;
+        for &v in row {
+            mn = mn.min(v);
+            mx = mx.max(v);
+        }
+        tex += (mx - mn) as f64;
+        n += 1;
+        i += step;
+    }
+    if n == 0 || tex / (n as f64) < 8.0 {
+        return false;
+    }
+    let mut inside_changed = 0usize;
+    for i in 0..4usize {
+        let y = if from_top {
+            run + i
+        } else {
+            match h.checked_sub(run + i + 2) {
+                Some(v) => v,
+                None => continue,
+            }
+        };
+        if y < h && cur.row_mask[y] > 0 {
+            inside_changed += 1;
+        }
+    }
+    inside_changed > 0
+}
+
+#[derive(Clone, Copy, Default)]
+struct Step {
+    shift: i64,
+    static_top: usize,
+    static_bottom: usize,
+    top_is_bar: bool,
+    bottom_is_bar: bool,
+    confident: bool,
+    out_of_range: bool,
+}
+
+struct Matcher;
+
+impl Matcher {
+    /// Estimate how far the content moved between two consecutive frames.
+    /// A positive `shift` means content moved down (page scrolled up); the
+    /// frame's top in canvas coordinates moves up accordingly.
+    fn match_step(
+        prev: &FrameProfile,
+        prev_pixels: &[u8],
+        cur: &FrameProfile,
+        cur_pixels: &[u8],
+        w: usize,
+        h: usize,
+        hint: i64,
+        have_hint: bool,
+    ) -> Step {
+        let mut st = Step::default();
+        let cols = prev.cols;
+        if h < 24 || cols < 8 || cur.cols != cols || prev.lum.len() != cols * h || cur.lum.len() != cols * h {
+            return st;
+        }
+        if prev_pixels.len() != w * h * 4 || cur_pixels.len() != w * h * 4 {
+            return st;
+        }
+        st.static_top = identical_edge_run(prev_pixels, cur_pixels, w, h, false);
+        st.static_bottom = identical_edge_run(prev_pixels, cur_pixels, w, h, true);
+
+        // Index of changed sample points, grouped by row.
+        let mut mask_cols: Vec<u16> = Vec::new();
+        let mut row_begin: Vec<u32> = vec![0; h + 1];
+        let mut active_rows = 0usize;
+        for r in 0..h {
+            row_begin[r] = mask_cols.len() as u32;
+            let base = r * cols;
+            let mut n = 0usize;
+            for c in 0..cols {
+                if cur.mask[base + c] != 0 {
+                    mask_cols.push(c as u16);
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                active_rows += 1;
+            }
+        }
+        row_begin[h] = mask_cols.len() as u32;
+        let masked = mask_cols.len();
+        if masked == 0 {
+            return st;
+        }
+        if active_rows < (h / 16).max(12) || masked < 400 {
+            return st;
+        }
+        st.top_is_bar = edge_is_bar(cur, h, cols, st.static_top, true);
+        st.bottom_is_bar = edge_is_bar(cur, h, cols, st.static_bottom, false);
+
+        // Sticky bars are not document content: never compare them.
+        let skip_top = st.static_top.min(h);
+        let skip_bottom = st.static_bottom.min(h.saturating_sub(skip_top));
+        let min_overlap = MIN_OVERLAP_ROWS.max(h / 6);
+        let max_shift = ((h * SEARCH_PCT) / 100).max(8) as i64;
+        let skip_delta = |r: usize, d: i64| -> Option<usize> {
+            let rr = r as i64 + d;
+            if rr < skip_top as i64 || rr >= (h - skip_bottom) as i64 {
+                None
+            } else {
+                Some(rr as usize)
+            }
+        };
+
+        // Coarse pass: sparse changed samples from the previous frame.
+        let mut samples: Vec<(u16, u16, u8)> = Vec::new();
+        let row_step = (h / 180).max(1);
+        let mut r = 0usize;
+        while r < h {
+            if r >= skip_top && r < h - skip_bottom {
+                let b = row_begin[r] as usize;
+                let e = row_begin[r + 1] as usize;
+                if e > b {
+                    let stride = ((e - b) / 12).max(1);
+                    let mut i = b;
+                    while i < e && samples.len() < 4096 {
+                        let c = mask_cols[i] as usize;
+                        samples.push((r as u16, c as u16, prev.lum[r * cols + c]));
+                        i += stride;
+                    }
+                }
+            }
+            if samples.len() >= 4096 {
+                break;
+            }
+            r += row_step;
+        }
+        if samples.len() < 64 {
+            return st;
+        }
+
+        let coarse_bad = |d: i64| -> f64 {
+            let mut matched = 0i64;
+            let mut total = 0i64;
+            for &(sr, sc, v) in &samples {
+                let Some(rr) = skip_delta(sr as usize, d) else {
+                    continue;
+                };
+                let cv = cur.lum[rr * cols + sc as usize];
+                if (v as i32 - cv as i32).abs() <= MATCH_TOL {
+                    matched += 1;
+                }
+                total += 1;
+            }
+            if total < (samples.len() / 6).max(48) as i64 {
+                return 1e9;
+            }
+            1.0 - matched as f64 / total as f64
+        };
+
+        let mut peaks: Vec<(i64, f64)> = Vec::new();
+        let mut d = -max_shift;
+        while d <= max_shift {
+            let s = coarse_bad(d);
+            if s < 1e8 {
+                peaks.push((d, s));
+            }
+            d += 1;
+        }
+        if peaks.is_empty() {
+            return st;
+        }
+        let hint_scale = (h / 8).max(8) as f64;
+        let rank = |dd: i64, bad: f64| -> f64 {
+            if !have_hint {
+                bad
+            } else {
+                let dev = ((dd - hint).abs() as f64 / hint_scale).min(1.0);
+                bad + 0.15 * dev
+            }
+        };
+        peaks.sort_by(|a, b| {
+            rank(a.0, a.1)
+                .partial_cmp(&rank(b.0, b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.abs().cmp(&b.0.abs()))
+        });
+        let mut cands: Vec<i64> = vec![0];
+        let mut centers: Vec<i64> = Vec::new();
+        for &(pd, _) in &peaks {
+            if centers.iter().any(|&c| (c - pd).abs() < 8) {
+                continue;
+            }
+            centers.push(pd);
+            for k in -2..=2 {
+                cands.push(pd + k);
+            }
+            if centers.len() >= 2 {
+                break;
+            }
+        }
+        cands.sort_unstable();
+        cands.dedup();
+
+        let fine_bad = |d: i64| -> f64 {
+            if d.abs() >= h as i64 {
+                return 1e9;
+            }
+            let r0 = (-d).max(0) as usize;
+            let r1 = (h as i64 - d).clamp(0, h as i64) as usize;
+            if r1 <= r0 || r1 - r0 < min_overlap {
+                return 1e9;
+            }
+            let mut rows: Vec<(u32, u32)> = Vec::new();
+            for rr0 in r0..r1 {
+                if rr0 < skip_top || rr0 >= h - skip_bottom {
+                    continue;
+                }
+                let Some(rr) = skip_delta(rr0, d) else {
+                    continue;
+                };
+                let b = row_begin[rr0] as usize;
+                let e = row_begin[rr0 + 1] as usize;
+                if e <= b {
+                    continue;
+                }
+                let mut miss = 0u32;
+                for &mc in &mask_cols[b..e] {
+                    let c = mc as usize;
+                    let av = prev.lum[rr0 * cols + c] as i32;
+                    let cv = cur.lum[rr * cols + c] as i32;
+                    if (av - cv).abs() > MATCH_TOL {
+                        miss += 1;
+                    }
+                }
+                rows.push(((e - b) as u32, miss));
+            }
+            if rows.len() < (min_overlap / 2).max(8) {
+                return 1e9;
+            }
+            rows.sort_by(|a, b| {
+                (a.1 as f64 / a.0 as f64)
+                    .partial_cmp(&(b.1 as f64 / b.0 as f64))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let keep = (rows.len() * 9 / 10).max(1);
+            let mut total = 0u64;
+            let mut miss = 0u64;
+            for &(n, m) in &rows[..keep] {
+                total += n as u64;
+                miss += m as u64;
+            }
+            if total == 0 {
+                return 1e9;
+            }
+            miss as f64 / total as f64
+        };
+
+        let mut best_d = 0i64;
+        let mut best_bad = 1e9f64;
+        for &dd in &cands {
+            if dd.abs() > max_shift {
+                continue;
+            }
+            let c = fine_bad(dd);
+            if c >= 1e8 {
+                continue;
+            }
+            if c < best_bad - 0.003 || (c <= best_bad + 0.003 && rank(dd, c) < rank(best_d, best_bad)) {
+                best_bad = best_bad.min(c);
+                best_d = dd;
+            }
+        }
+        if best_bad > 1e8 {
+            return st;
+        }
+        let mut second_bad = 1e9f64;
+        let mut second_d = 0i64;
+        for &dd in &cands {
+            if (dd - best_d).abs() < 6 {
+                continue;
+            }
+            let c = fine_bad(dd);
+            if c < second_bad {
+                second_bad = c;
+                second_d = dd;
+            }
+        }
+        if best_d == 0 {
+            return st;
+        }
+        if best_bad > ACCEPT_BAD {
+            return st;
+        }
+        if second_bad < best_bad + SECOND_GAP && (second_d - best_d).abs() >= 8 {
+            return st;
+        }
+        if best_d.abs() > (h * TRUSTED_PCT / 100) as i64 {
+            st.out_of_range = true;
+            st.shift = best_d;
+            return st;
+        }
+        st.shift = best_d;
+        st.confident = true;
+        st
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Placed {
+    ok: bool,
+    top: i64,
 }
 
 pub struct Stitcher {
     w: usize,
     h: usize,
     row_bytes: usize,
+    cols: usize,
     canvas: Vec<u8>,
+    /// Sampled luminance mirror of the canvas, `cols * height`.
+    canvas_lum: Vec<u8>,
     height: usize,
-    /// Top row of the current frame, relative to the canvas top (can be negative
-    /// only transiently before prepending). Keeps back-and-forth scrolling exact.
-    vp: i64,
-    prev: Vec<u8>,
-    prev_gray: Vec<u8>,
-    prev_tex: Vec<u32>,
-    has_prev: bool,
+    /// Canvas row of the previous baseline frame's first row.
+    pos: i64,
+    /// Predicted canvas row for the next frame's first row.
+    predicted: i64,
+    prev: FrameProfile,
+    prev_pixels: Vec<u8>,
+    started: bool,
+    too_long: bool,
+    fixed_top: usize,
+    fixed_bottom: usize,
+    cand_top: usize,
+    cand_bottom: usize,
+    top_hits: u32,
+    bottom_hits: u32,
+    top_miss: u32,
+    bottom_miss: u32,
+    last_shift: i64,
+    have_shift: bool,
+    lost_motion: u32,
     max_height: usize,
-    max_d: usize,
 }
 
 impl Stitcher {
     pub fn new(w: usize, h: usize, max_height: usize) -> Self {
-        let min_overlap = ((h * 25) / 100).max(24).min(h / 2).max(1);
-        let max_d = h.saturating_sub(min_overlap).max(1);
+        let cols = sample_cols(w).0;
         Self {
             w,
             h,
             row_bytes: w * 4,
+            cols,
             canvas: Vec::new(),
+            canvas_lum: Vec::new(),
             height: 0,
-            vp: 0,
-            prev: Vec::new(),
-            prev_gray: Vec::new(),
-            prev_tex: Vec::new(),
-            has_prev: false,
+            pos: 0,
+            predicted: 0,
+            prev: FrameProfile::default(),
+            prev_pixels: Vec::new(),
+            started: false,
+            too_long: false,
+            fixed_top: 0,
+            fixed_bottom: 0,
+            cand_top: 0,
+            cand_bottom: 0,
+            top_hits: 0,
+            bottom_hits: 0,
+            top_miss: 0,
+            bottom_miss: 0,
+            last_shift: 0,
+            have_shift: false,
+            lost_motion: 0,
             max_height: max_height.max(h),
-            max_d,
         }
     }
 
@@ -182,140 +624,446 @@ impl Stitcher {
         &self.canvas
     }
 
+    fn content_top(&self) -> usize {
+        self.fixed_top
+    }
+
+    fn content_bottom(&self) -> usize {
+        (self.fixed_top + 8).max(self.h.saturating_sub(self.fixed_bottom))
+    }
+
+    fn set_baseline(&mut self, cur: FrameProfile, frame: &[u8]) {
+        self.prev = cur;
+        self.prev_pixels.clear();
+        self.prev_pixels.extend_from_slice(frame);
+    }
+
+    fn trim_bottom(&mut self, rows: usize) {
+        let rows = rows.min(self.height.saturating_sub(1));
+        if rows == 0 {
+            return;
+        }
+        self.canvas.truncate(self.canvas.len() - rows * self.row_bytes);
+        self.canvas_lum.truncate(self.canvas_lum.len() - rows * self.cols);
+        self.height -= rows;
+    }
+
+    fn trim_top(&mut self, rows: usize) {
+        let rows = rows.min(self.height.saturating_sub(1));
+        if rows == 0 {
+            return;
+        }
+        self.canvas.drain(..rows * self.row_bytes);
+        self.canvas_lum.drain(..rows * self.cols);
+        self.height -= rows;
+    }
+
+    fn splice_crop(content_h: usize, grow: usize) -> usize {
+        let quarter = (content_h + 3) / 4;
+        (content_h / 2).max(quarter + grow).clamp(1, content_h)
+    }
+
+    /// Fraction of masked pixels that disagree with the canvas when the frame
+    /// is placed at `frame_top`.  Returns 1e9 when there is not enough overlap
+    /// to judge.
+    fn canvas_bad_at(&self, cur: &FrameProfile, frame_top: i64, row_step: usize, col_step: usize) -> f64 {
+        let h = self.h;
+        let cols = self.cols;
+        let mut matched = 0i64;
+        let mut total = 0i64;
+        let mut rows = 0i64;
+        let mut r = 0usize;
+        while r < h {
+            let cy = frame_top + r as i64;
+            if cy >= 0 && (cy as usize) < self.height && cur.row_mask[r] > 0 {
+                let base = r * cols;
+                let cbase = cy as usize * cols;
+                let mut used = false;
+                let mut c = 0usize;
+                while c < cols {
+                    if cur.mask[base + c] != 0 {
+                        let lf = cur.lum[base + c] as i32;
+                        let lc = self.canvas_lum[cbase + c] as i32;
+                        if (lf - lc).abs() <= ANCHOR_TOL {
+                            matched += 1;
+                        }
+                        total += 1;
+                        used = true;
+                    }
+                    c += col_step;
+                }
+                if used {
+                    rows += 1;
+                }
+            }
+            r += row_step;
+        }
+        let need_rows = 6usize.max((h / 8).max(16) / row_step.max(1));
+        let need_total = 48usize.max(200 / (row_step * col_step).max(1));
+        if (total as usize) < need_total || (rows as usize) < need_rows {
+            return 1e9;
+        }
+        1.0 - matched as f64 / total as f64
+    }
+
+    fn geometric_top(&self, predicted: i64) -> i64 {
+        let append_side = predicted + self.h as i64 / 2 >= self.height as i64 / 2;
+        if append_side {
+            self.height as i64 - self.content_top() as i64
+        } else {
+            -(self.content_bottom() as i64)
+        }
+    }
+
+    fn scan_around(&self, cur: &FrameProfile, predicted: i64, win: i64) -> Placed {
+        let h = self.h as i64;
+        let ch = self.height as i64;
+        let min_span = 48i64.max(h / 6);
+        let lo = (-h + min_span).max(predicted - win);
+        let hi = (ch - min_span).min(predicted + win);
+        if hi < lo {
+            return Placed::default();
+        }
+        let step = ((hi - lo) / 100).max(2);
+        let mut scan: Vec<(i64, f64)> = Vec::new();
+        let mut top = lo;
+        while top <= hi {
+            let bad = self.canvas_bad_at(cur, top, 4, 4);
+            if bad < 1e8 {
+                scan.push((top, bad));
+            }
+            top += step;
+        }
+        if scan.is_empty() {
+            return Placed::default();
+        }
+        let mut bi = 0usize;
+        for i in 1..scan.len() {
+            if scan[i].1 < scan[bi].1 {
+                bi = i;
+            }
+        }
+        let mut best_top = scan[bi].0;
+        let mut best_bad = scan[bi].1;
+        let refine_lo = lo.max(best_top - step);
+        let refine_hi = hi.min(best_top + step);
+        let mut t = refine_lo;
+        while t <= refine_hi {
+            let bad = self.canvas_bad_at(cur, t, 1, 2);
+            if bad < best_bad {
+                best_bad = bad;
+                best_top = t;
+            }
+            t += 1;
+        }
+        if best_bad > PLACE_BAD_CAP {
+            return Placed::default();
+        }
+        // Uniqueness: a far-away alternative must be clearly worse.
+        let mut alt_bad = 1e9f64;
+        for &(st, sb) in &scan {
+            if (st - best_top).abs() < 8 {
+                continue;
+            }
+            alt_bad = alt_bad.min(sb);
+        }
+        if alt_bad >= best_bad + PLACE_GAP || alt_bad >= 1e8 {
+            return Placed {
+                ok: true,
+                top: best_top,
+            };
+        }
+        // Equally good positions: scrolling is continuous, prefer the one
+        // nearest the prediction; reject when ties are far apart.
+        let mut tie_top = best_top;
+        let mut tie_dist = (best_top - predicted).abs();
+        for &(st, sb) in &scan {
+            if sb > best_bad + TIE_EPS {
+                continue;
+            }
+            let d = (st - predicted).abs();
+            if d < tie_dist {
+                tie_dist = d;
+                tie_top = st;
+            }
+        }
+        let mut far_tie = false;
+        for &(st, sb) in &scan {
+            if sb > best_bad + TIE_EPS {
+                continue;
+            }
+            if (st - tie_top).abs() > TIE_SPAN {
+                far_tie = true;
+            }
+        }
+        if !far_tie && tie_dist <= 48.max(h / 6) {
+            return Placed {
+                ok: true,
+                top: tie_top,
+            };
+        }
+        Placed::default()
+    }
+
+    fn locate(&self, cur: &FrameProfile, predicted: i64, win: i64) -> Placed {
+        let h = self.h as i64;
+        let min_span = 48i64.max(h / 6);
+        let overlap_rows = (self.height as i64).min(predicted + h) - predicted.max(0);
+        if overlap_rows < min_span.max(h / 4) {
+            return Placed {
+                ok: true,
+                top: self.geometric_top(predicted),
+            };
+        }
+        let mut out = self.scan_around(cur, predicted, win);
+        if !out.ok {
+            out = self.scan_around(cur, predicted, (h / 2).max(96));
+        }
+        out
+    }
+
+    fn grow_down(&mut self, frame: &[u8], cur: &FrameProfile) -> Option<usize> {
+        let ct = self.content_top();
+        let cb = self.content_bottom();
+        let content_h = cb.saturating_sub(ct);
+        let need = (self.pos + cb as i64 - self.height as i64).max(0) as usize;
+        let grow = need.min(content_h);
+        if grow == 0 {
+            return Some(0);
+        }
+        let crop = Self::splice_crop(content_h, grow);
+        let overlap = crop.saturating_sub(grow).min(self.height.saturating_sub(1));
+        let take = overlap + grow;
+        let src_top = ct.max(cb.saturating_sub(take));
+        let actual = cb.saturating_sub(src_top);
+        if actual == 0 {
+            return Some(0);
+        }
+        let net = actual.saturating_sub(overlap);
+        if self.height + net > self.max_height {
+            self.too_long = true;
+            return None;
+        }
+        if overlap > 0 {
+            self.trim_bottom(overlap);
+        }
+        let rb = self.row_bytes;
+        self.canvas
+            .extend_from_slice(&frame[src_top * rb..(src_top + actual) * rb]);
+        let cols = self.cols;
+        self.canvas_lum
+            .extend_from_slice(&cur.lum[src_top * cols..(src_top + actual) * cols]);
+        self.height += actual;
+        Some(net)
+    }
+
+    fn grow_up(&mut self, frame: &[u8], cur: &FrameProfile) -> Option<usize> {
+        let ct = self.content_top();
+        let cb = self.content_bottom();
+        let content_h = cb.saturating_sub(ct);
+        let need = (-(self.pos + ct as i64)).max(0) as usize;
+        let grow = need.min(content_h);
+        if grow == 0 {
+            return Some(0);
+        }
+        let crop = Self::splice_crop(content_h, grow);
+        let overlap = crop.saturating_sub(grow).min(self.height.saturating_sub(1));
+        let take = overlap + grow;
+        let src_end = cb.min(ct + take);
+        let actual = src_end.saturating_sub(ct);
+        if actual == 0 {
+            return Some(0);
+        }
+        let net = actual.saturating_sub(overlap);
+        if self.height + net > self.max_height {
+            self.too_long = true;
+            return None;
+        }
+        if overlap > 0 {
+            self.trim_top(overlap);
+        }
+        let rb = self.row_bytes;
+        let cols = self.cols;
+        self.canvas
+            .splice(0..0, frame[ct * rb..(ct + actual) * rb].iter().copied());
+        self.canvas_lum
+            .splice(0..0, cur.lum[ct * cols..(ct + actual) * cols].iter().copied());
+        self.height += actual;
+        self.pos += net as i64;
+        Some(net)
+    }
+
+    /// Sticky top/bottom bars are recognised only when the same textured band
+    /// stays static on several consecutive frames while inner content moves.
+    fn update_bands(&mut self, s: &Step) {
+        fn upd(
+            run: usize,
+            is_bar: bool,
+            fixed: &mut usize,
+            cand: &mut usize,
+            hits: &mut u32,
+            miss: &mut u32,
+            h: usize,
+        ) {
+            let cap = (h * 2 / 5).max(8);
+            if run >= 6 && is_bar && run <= cap {
+                if (*cand as i64 - run as i64).abs() <= 3 {
+                    *hits += 1;
+                } else {
+                    *cand = run;
+                    *hits = 1;
+                }
+                *miss = 0;
+                if *fixed == 0 {
+                    if *hits >= 2 || run >= 24 {
+                        *fixed = *cand;
+                    }
+                } else if *hits >= 2 && (*cand as i64 - *fixed as i64).abs() > 2 {
+                    *fixed = *cand;
+                }
+            } else {
+                *hits = 0;
+                if *fixed > 0 && run + 6 >= *fixed {
+                    *miss = 0;
+                    return;
+                }
+                *miss += 1;
+                if *miss >= 3 {
+                    *fixed = 0;
+                    *cand = 0;
+                    *hits = 0;
+                    *miss = 0;
+                }
+            }
+        }
+        let h = self.h;
+        upd(
+            s.static_top,
+            s.top_is_bar,
+            &mut self.fixed_top,
+            &mut self.cand_top,
+            &mut self.top_hits,
+            &mut self.top_miss,
+            h,
+        );
+        upd(
+            s.static_bottom,
+            s.bottom_is_bar,
+            &mut self.fixed_bottom,
+            &mut self.cand_bottom,
+            &mut self.bottom_hits,
+            &mut self.bottom_miss,
+            h,
+        );
+        if self.fixed_top + self.fixed_bottom > h * 3 / 5 {
+            self.fixed_top = 0;
+            self.fixed_bottom = 0;
+            self.cand_top = 0;
+            self.cand_bottom = 0;
+            self.top_hits = 0;
+            self.bottom_hits = 0;
+        }
+    }
+
     pub fn push_frame(&mut self, frame: &[u8]) -> FrameResult {
         if self.w == 0 || self.h == 0 || frame.len() != self.w * self.h * 4 {
             return FrameResult::Unchanged;
         }
-        if !self.has_prev {
-            self.canvas.clear();
-            self.canvas.extend_from_slice(frame);
-            self.height = self.h;
-            self.vp = 0;
-            collect_gray(frame, self.w, &mut self.prev_gray);
-            self.prev_tex = row_textures(&self.prev_gray, self.w, self.h, col_step(self.w));
-            self.prev.clear();
-            self.prev.extend_from_slice(frame);
-            self.has_prev = true;
-            return FrameResult::First;
+        if self.too_long {
+            return FrameResult::Full;
         }
-        if frame == self.prev.as_slice() {
-            return FrameResult::Unchanged;
-        }
-
-        let step = col_step(self.w);
-        let samples_per_row = sample_count(self.w, step);
-        let mut gray = Vec::with_capacity(self.w * self.h);
-        collect_gray(frame, self.w, &mut gray);
-        let tex = row_textures(&gray, self.w, self.h, step);
-        let tex_min = (samples_per_row as u32 * 2).max(4);
-        let total_textured = tex.iter().filter(|&&t| t >= tex_min).count();
-        if total_textured < 3 || samples_per_row == 0 {
+        let mut cur = FrameProfile::build(frame, self.w, self.h);
+        if cur.textured_rows(self.h) < 3 {
             return FrameResult::Blank;
         }
-
-        // Search both directions over all admissible offsets, scoring only
-        // textured rows of the incoming frame. Iterating by increasing |d| and
-        // requiring a strict improvement makes ties prefer the smallest shift.
-        let mut best_score = f32::MAX;
-        let mut best: Option<(i64, usize)> = None; // (signed offset, textured rows matched)
-        let min_rows = 3usize;
-        for d in 1..=self.max_d {
-            // Down: content moved up; new[r] ~ prev[r + d].
-            {
-                let overlap = self.h - d;
-                let mut sad = 0u64;
-                let mut trows = 0usize;
-                for r in 0..overlap {
-                    if tex[r] >= tex_min {
-                        sad += row_sad(&gray, r, &self.prev_gray, r + d, self.w, step);
-                        trows += 1;
-                        if trows >= 4 && (sad as f32 / (trows * samples_per_row) as f32) >= best_score + 6.0 {
-                            break;
-                        }
-                    }
-                }
-                if trows >= min_rows {
-                    let score = sad as f32 / (trows * samples_per_row) as f32;
-                    if score + TIE_EPS < best_score {
-                        best_score = score;
-                        best = Some((d as i64, trows));
-                    }
-                }
-            }
-            // Up: content moved down; new[r] ~ prev[r - d] for r in d..h.
-            {
-                let overlap = self.h - d;
-                let mut sad = 0u64;
-                let mut trows = 0usize;
-                for r in d..self.h {
-                    if tex[r] >= tex_min {
-                        sad += row_sad(&gray, r, &self.prev_gray, r - d, self.w, step);
-                        trows += 1;
-                        if trows >= 4 && (sad as f32 / (trows * samples_per_row) as f32) >= best_score + 6.0 {
-                            break;
-                        }
-                    }
-                }
-                if trows >= min_rows && overlap > 0 {
-                    let score = sad as f32 / (trows * samples_per_row) as f32;
-                    if score + TIE_EPS < best_score {
-                        best_score = score;
-                        best = Some((-(d as i64), trows));
-                    }
-                }
-            }
+        if !self.started {
+            self.canvas.clear();
+            self.canvas.extend_from_slice(frame);
+            self.canvas_lum = cur.lum.clone();
+            self.height = self.h;
+            self.pos = 0;
+            self.predicted = 0;
+            self.set_baseline(cur, frame);
+            self.started = true;
+            return FrameResult::First;
         }
-
-        let Some((offset, _)) = best else {
-            return FrameResult::TooFast;
-        };
-        if best_score > MATCH_MAX_DIFF {
-            return FrameResult::TooFast;
+        if cur.same_as(&self.prev) {
+            return FrameResult::Unchanged;
         }
+        cur.mark_changed(&self.prev);
 
-        if offset > 0 {
-            let d = offset as usize;
-            let new_vp = self.vp + d as i64;
-            let new_bottom = new_vp + self.h as i64;
-            let extra = (new_bottom - self.height as i64).max(0) as usize;
-            let extra = extra.min(d).min(self.h);
-            if extra > 0 && self.height + extra > self.max_height {
-                return FrameResult::Full;
-            }
-            if extra > 0 {
-                let start = (self.h - extra) * self.row_bytes;
-                self.canvas.extend_from_slice(&frame[start..]);
-                self.height += extra;
-            }
-            self.vp = new_vp;
-            self.store_prev(frame, gray, tex);
-            FrameResult::Down(extra)
+        let step = Matcher::match_step(
+            &self.prev,
+            &self.prev_pixels,
+            &cur,
+            frame,
+            self.w,
+            self.h,
+            self.last_shift,
+            self.have_shift,
+        );
+        let trusted = step.confident && !step.out_of_range;
+        if trusted {
+            self.predicted -= step.shift;
+        }
+        let changed_rows = cur.row_mask.iter().filter(|&&n| n > 0).count();
+        let saw_motion = step.shift != 0 || changed_rows >= (self.h / 8).max(8);
+
+        let win = if trusted {
+            (self.h / 24).max(32) as i64
         } else {
-            let d = (-offset) as usize;
-            let new_vp = self.vp - d as i64;
-            if new_vp < 0 {
-                let extra = ((-new_vp) as usize).min(d).min(self.h);
-                let mut next = Vec::with_capacity(self.canvas.len() + extra * self.row_bytes);
-                next.extend_from_slice(&frame[..extra * self.row_bytes]);
-                next.extend_from_slice(&self.canvas);
-                self.canvas = next;
-                self.height += extra;
-                self.vp = 0;
-                self.store_prev(frame, gray, tex);
-                FrameResult::Up(extra)
-            } else {
-                self.vp = new_vp;
-                self.store_prev(frame, gray, tex);
-                FrameResult::Up(0)
+            (self.h / 2).max(96) as i64
+        };
+        let mut placed = self.locate(&cur, self.predicted, win);
+        if !placed.ok && saw_motion {
+            self.lost_motion += 1;
+            if self.lost_motion >= RELOCALIZE {
+                // The page moved but the canvas has no usable overlap (e.g. a
+                // page-down jump): append geometrically rather than stall.
+                self.lost_motion = 0;
+                let top = self.geometric_top(self.predicted);
+                placed = Placed { ok: true, top };
             }
         }
-    }
+        if !placed.ok {
+            self.set_baseline(cur, frame);
+            return if saw_motion {
+                FrameResult::TooFast
+            } else {
+                FrameResult::Unchanged
+            };
+        }
+        self.lost_motion = 0;
 
-    fn store_prev(&mut self, frame: &[u8], gray: Vec<u8>, tex: Vec<u32>) {
-        self.prev.clear();
-        self.prev.extend_from_slice(frame);
-        self.prev_gray = gray;
-        self.prev_tex = tex;
+        let old_pos = self.pos;
+        self.pos = placed.top;
+        let shift = old_pos - self.pos;
+        let mut result = if shift < 0 {
+            FrameResult::Down(0)
+        } else if shift > 0 {
+            FrameResult::Up(0)
+        } else {
+            FrameResult::Unchanged
+        };
+        if shift != 0 {
+            self.update_bands(&step);
+            if self.pos + (self.content_bottom() as i64) > self.height as i64 {
+                match self.grow_down(frame, &cur) {
+                    Some(d) => result = FrameResult::Down(d),
+                    None => return FrameResult::Full,
+                }
+            } else if self.pos + (self.content_top() as i64) < 0 {
+                match self.grow_up(frame, &cur) {
+                    Some(d) => result = FrameResult::Up(d),
+                    None => return FrameResult::Full,
+                }
+            }
+        }
+        self.predicted = self.pos;
+        self.last_shift = shift;
+        self.have_shift = true;
+        self.set_baseline(cur, frame);
+        result
     }
 }
 
@@ -803,16 +1551,18 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
 mod tests {
     use super::*;
 
-    /// Synthetic "document": every row has a unique base colour plus dark blocks
-    /// whose positions depend on the row, guaranteeing strong row texture.
+    /// Synthetic "document": pseudo-random per-pixel colours so every row is
+    /// unique and strongly textured; scrolling copies rows verbatim.
     fn doc(w: usize, h: usize) -> Vec<u8> {
         let mut out = vec![0u8; w * h * 4];
         for y in 0..h {
             for x in 0..w {
-                let block = ((x / 3 + y / 2) % 5) == 0;
-                let r = if block { 20 } else { ((y * 5 + x * 3) % 200 + 40) as u8 };
-                let g = if block { 25 } else { ((y * 3 + 70) % 220 + 20) as u8 };
-                let b = if block { 30 } else { ((y * 7 + x) % 230 + 15) as u8 };
+                let yu = y as u32;
+                let xu = x as u32;
+                let seed = yu.wrapping_mul(7919) ^ xu.wrapping_mul(104729) ^ yu.wrapping_mul(31).wrapping_add(xu.wrapping_mul(17)) ^ (yu * xu).wrapping_mul(2654435761);
+                let r = 40 + (seed % 200) as u8;
+                let g = 30 + ((seed / 251 + yu * 13) % 210) as u8;
+                let b = 25 + ((seed / 7 + xu * 29) % 220) as u8;
                 let i = (y * w + x) * 4;
                 out[i] = r;
                 out[i + 1] = g;
@@ -826,6 +1576,40 @@ mod tests {
     fn view(document: &[u8], w: usize, h: usize, top: usize) -> Vec<u8> {
         let rb = w * 4;
         document[top * rb..(top + h) * rb].to_vec()
+    }
+
+    /// View with a textured, static sticky header of `bar` rows on top.
+    fn bar_view(document: &[u8], w: usize, h: usize, top: usize, bar: usize) -> Vec<u8> {
+        let rb = w * 4;
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..bar {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let v: u8 = if (x / 3 + y) % 2 == 0 { 40 } else { 200 };
+                out[i] = v;
+                out[i + 1] = v;
+                out[i + 2] = v;
+                out[i + 3] = 255;
+            }
+        }
+        let content_h = h - bar;
+        out[bar * rb..].copy_from_slice(&document[top * rb..(top + content_h) * rb]);
+        out
+    }
+
+    /// Scroll view with a tiny blinking block at a fixed frame position.
+    fn anim_view(document: &[u8], w: usize, h: usize, top: usize, tick: usize) -> Vec<u8> {
+        let mut out = view(document, w, h, top);
+        let v: u8 = if tick % 2 == 0 { 0 } else { 255 };
+        for y in 60..63 {
+            for x in 4..9 {
+                let i = (y * w + x) * 4;
+                out[i] = v;
+                out[i + 1] = v;
+                out[i + 2] = v;
+            }
+        }
+        out
     }
 
     #[test]
@@ -865,13 +1649,13 @@ mod tests {
         let document = doc(w, 400);
         let mut st = Stitcher::new(w, h, 2000);
         st.push_frame(&view(&document, w, h, 0));
-        // max_d = 120 - 30 = 90, so a 150px jump cannot be matched
+        // A 150px jump leaves no overlap with the 120px viewport.
         assert_eq!(st.push_frame(&view(&document, w, h, 150)), FrameResult::TooFast);
         assert_eq!(st.height(), 120);
-        // previous frame was kept, so a normal step still works
+        // Canvas anchoring still finds the next frame at its true position.
         assert_eq!(st.push_frame(&view(&document, w, h, 30)), FrameResult::Down(30));
         assert_eq!(st.height(), 150);
-        assert_eq!(&st.canvas()[..w * h * 4], &document[..w * h * 4]);
+        assert_eq!(st.canvas(), &document[..150 * w * 4]);
     }
 
     #[test]
@@ -917,6 +1701,47 @@ mod tests {
         assert_eq!(st.height(), 180);
         assert_eq!(st.push_frame(&view(&document, w, h, 90)), FrameResult::Full);
         assert_eq!(st.height(), 180);
+    }
+
+    #[test]
+    fn sticky_header_is_not_duplicated_into_the_stitched_canvas() {
+        let (w, h, bar) = (48, 120, 20);
+        let document = doc(w, 400);
+        let content_h = h - bar;
+        let mut st = Stitcher::new(w, h, 2000);
+        assert_eq!(st.push_frame(&bar_view(&document, w, h, 0, bar)), FrameResult::First);
+        for top in [30usize, 60, 90, 120] {
+            assert_eq!(
+                st.push_frame(&bar_view(&document, w, h, top, bar)),
+                FrameResult::Down(30),
+                "top={top}"
+            );
+        }
+        // 1 viewport + 4 scroll steps of content; the bar only appears once at the top.
+        assert_eq!(st.height(), h + 120);
+        let rb = w * 4;
+        let doc_rows = 220;
+        assert_eq!(
+            &st.canvas()[bar * rb..(bar + doc_rows) * rb],
+            &document[..doc_rows * rb]
+        );
+        let _ = content_h;
+    }
+
+    #[test]
+    fn blinking_small_element_does_not_break_alignment() {
+        let (w, h) = (48, 120);
+        let document = doc(w, 400);
+        let mut st = Stitcher::new(w, h, 2000);
+        assert_eq!(st.push_frame(&anim_view(&document, w, h, 0, 0)), FrameResult::First);
+        for (i, top) in [30usize, 60, 90, 120, 150].iter().enumerate() {
+            assert_eq!(
+                st.push_frame(&anim_view(&document, w, h, *top, i + 1)),
+                FrameResult::Down(30),
+                "top={top}"
+            );
+        }
+        assert_eq!(st.height(), h + 150);
     }
 
     #[test]
