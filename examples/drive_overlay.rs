@@ -22,6 +22,7 @@
 //!   enter | esc                                      keyboard finish / cancel
 //!   wait:ms                                          sleep
 //!   vscroll:<n>[,ms]                                 post n WM_VSCROLL line-downs (260 ms apart by default)
+//!   scroll_auto                                      click the auto-scroll (▶/⏸) button on the scroll bar
 //!   scroll_done | scroll_cancel                      click ✓ / ✕ on the scrolling capture bar
 //!   record_done | record_cancel | record_pause       click ✓ / ✕ / ⏸ on the recording bar
 
@@ -349,14 +350,18 @@ fn main() {
                         println!("{name} clicked");
                     }
                 }
-                "scroll_done" | "scroll_cancel" => {
+                "scroll_done" | "scroll_cancel" | "scroll_auto" => {
                     let cls = wide("RustShotScrollBar");
                     let bar = FindWindowW(cls.as_ptr(), null());
                     if bar.is_null() {
                         println!("scroll bar window not found");
                     } else {
-                        // BAR_W = 452, BAR_H = 44: finish centre (388,22), cancel centre (428,22)
-                        let x = if name == "scroll_done" { 388 } else { 428 };
+                        // BAR_W = 452, BAR_H = 44: auto (348,22), finish (388,22), cancel (428,22)
+                        let x = match name {
+                            "scroll_done" => 388,
+                            "scroll_cancel" => 428,
+                            _ => 348,
+                        };
                         click(bar, x, 22);
                         println!("{name} clicked");
                     }

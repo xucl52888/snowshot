@@ -13,12 +13,19 @@ use std::cell::RefCell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, EndPaint, HBRUSH, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, EndPaint, ScreenToClient, HBRUSH, PAINTSTRUCT,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_RETURN};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, VK_ESCAPE, VK_RETURN,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture;
@@ -31,6 +38,22 @@ const BAR_W: i32 = 452;
 const BAR_H: i32 = 44;
 const EDGE: i32 = 4;
 const TIMER_ID: usize = 1;
+const AUTO_TIMER_ID: usize = 2;
+const AUTO_TICK_MS: u32 = 10;
+/// Auto-scroll speed target, in viewport heights per second.
+const AUTO_TARGET_VIEWPORT_PER_SEC: f64 = 0.8;
+/// Initial guess for how much one wheel notch scrolls (fraction of viewport).
+const AUTO_ASSUMED_PX_PER_NOTCH: f64 = 0.15;
+const AUTO_QUICK_SAMPLE_MS: f64 = 64.0;
+const AUTO_SAMPLE_MS: f64 = 320.0;
+const AUTO_MIN_INTERVAL_MS: f64 = 10.0;
+const AUTO_MAX_INTERVAL_MS: f64 = 200.0;
+const AUTO_START_GRACE_MS: u64 = 450;
+const AUTO_BOTTOM_MS: u64 = 900;
+const AUTO_CHANGE_HOLD_MS: u64 = 3000;
+/// Tag put into synthetic wheel input so it can be told apart from the user.
+const SYNTH_WHEEL_MARK: usize = 0x5253_4854;
+const WHEEL_NOTCH: i32 = 120;
 const MAX_FAILS: u32 = 12;
 const MAX_CANVAS_BYTES: usize = 192 * 1024 * 1024;
 const MAX_CANVAS_H: usize = 36000;
@@ -577,6 +600,7 @@ pub struct Stitcher {
     last_shift: i64,
     have_shift: bool,
     lost_motion: u32,
+    last_motion: i64,
     max_height: usize,
 }
 
@@ -608,6 +632,7 @@ impl Stitcher {
             last_shift: 0,
             have_shift: false,
             lost_motion: 0,
+            last_motion: 0,
             max_height: max_height.max(h),
         }
     }
@@ -622,6 +647,12 @@ impl Stitcher {
 
     pub fn canvas(&self) -> &[u8] {
         &self.canvas
+    }
+
+    /// Pixels the last pushed frame moved on the canvas (0 when it was not
+    /// accepted). Used by the auto-scroll speed controller.
+    pub fn last_moved_px(&self) -> usize {
+        self.last_motion.unsigned_abs() as usize
     }
 
     fn content_top(&self) -> usize {
@@ -966,6 +997,7 @@ impl Stitcher {
     }
 
     pub fn push_frame(&mut self, frame: &[u8]) -> FrameResult {
+        self.last_motion = 0;
         if self.w == 0 || self.h == 0 || frame.len() != self.w * self.h * 4 {
             return FrameResult::Unchanged;
         }
@@ -1061,6 +1093,7 @@ impl Stitcher {
         }
         self.predicted = self.pos;
         self.last_shift = shift;
+        self.last_motion = shift;
         self.have_shift = true;
         self.set_baseline(cur, frame);
         result
@@ -1136,6 +1169,13 @@ pub fn bar_buttons() -> (IRect, IRect) {
     (finish, cancel)
 }
 
+/// Auto-scroll (play / pause) button, placed left of the finish button.
+pub fn bar_auto_button() -> IRect {
+    let (finish, _) = bar_buttons();
+    let y = (BAR_H - 36) / 2;
+    IRect::new(finish.x - 4 - 36, y, 36, 36)
+}
+
 struct ScrollSession {
     bar: HWND,
     edges: [HWND; 4],
@@ -1147,8 +1187,25 @@ struct ScrollSession {
     warn: bool,
     hover: Option<usize>,
     fails: u32,
+    btn_auto: IRect,
     btn_finish: IRect,
     btn_cancel: IRect,
+    auto_on: bool,
+    auto_done: bool,
+    auto_started: Instant,
+    auto_last_motion: Instant,
+    auto_last_change: Instant,
+    auto_window_start: Instant,
+    auto_moved_px: f64,
+    auto_total_moved: f64,
+    auto_quick_samples: u32,
+    auto_accum_ms: f64,
+    auto_last_tick: Instant,
+    auto_pulse_interval_ms: f64,
+    auto_inject: bool,
+    auto_stall_since: Option<Instant>,
+    auto_target: HWND,
+    auto_target_ms: Instant,
 }
 
 thread_local! {
@@ -1182,7 +1239,7 @@ fn redraw_bar(s: &mut ScrollSession) {
     };
     if let Some(mask) = text::rasterize_cached(&s.status, 13.0) {
         // hard-truncate long statuses to the room left of the buttons
-        let max_w = (s.btn_finish.x - 30 - 8).max(20);
+        let max_w = (s.btn_auto.x - 30 - 8).max(20);
         let nw = mask.width.min(max_w);
         if nw > 0 {
             let h = mask.height;
@@ -1202,10 +1259,11 @@ fn redraw_bar(s: &mut ScrollSession) {
         }
     }
 
-    // buttons
-    for (idx, rect, is_finish) in [
-        (0usize, s.btn_finish, true),
-        (1usize, s.btn_cancel, false),
+    // buttons: auto-scroll toggle (2), finish (0), cancel (1)
+    for (idx, rect, kind) in [
+        (2usize, s.btn_auto, 0u8),
+        (0usize, s.btn_finish, 1u8),
+        (1usize, s.btn_cancel, 2u8),
     ] {
         let hovered = s.hover == Some(idx);
         let bg = if hovered {
@@ -1224,14 +1282,269 @@ fn redraw_bar(s: &mut ScrollSession) {
         );
         let cx = rect.x as f32 + rect.w as f32 / 2.0;
         let cy = rect.y as f32 + rect.h as f32 / 2.0;
-        if is_finish {
-            render::draw_check_icon(&mut s.frame, cx, cy, [52, 199, 89, 255], 0.92);
-        } else {
-            render::draw_cross_icon(&mut s.frame, cx, cy, [255, 110, 100, 255], 0.92);
+        match kind {
+            0 => {
+                if s.auto_on {
+                    render::draw_pause_icon(&mut s.frame, cx, cy, [110, 190, 255, 255], 0.86);
+                } else {
+                    render::draw_play_icon(&mut s.frame, cx, cy, [236, 237, 243, 255], 0.86);
+                }
+            }
+            1 => render::draw_check_icon(&mut s.frame, cx, cy, [52, 199, 89, 255], 0.92),
+            _ => render::draw_cross_icon(&mut s.frame, cx, cy, [255, 110, 100, 255], 0.92),
         }
     }
 
     crate::overlay::present_pixmap(s.bar, &s.frame, &mut s.present);
+}
+
+fn auto_target_px_per_sec(s: &ScrollSession) -> f64 {
+    (s.region.h as f64 * AUTO_TARGET_VIEWPORT_PER_SEC).max(60.0)
+}
+
+/// Resolve the window under the region centre that should receive wheel
+/// messages: walk top-level windows in z-order (skipping our own process,
+/// hidden/disabled and click-through windows), then descend to the deepest
+/// child at the screen point.
+unsafe fn scroll_target_at(sx: i32, sy: i32) -> HWND {
+    let self_pid = GetCurrentProcessId();
+    let mut target: HWND = null_mut();
+    let mut w = GetTopWindow(null_mut());
+    let pass_through = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+    while !w.is_null() {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid);
+        let ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if pid != self_pid
+            && IsWindowVisible(w) != 0
+            && IsWindowEnabled(w) != 0
+            && (ex & pass_through) != pass_through
+        {
+            let mut rc: RECT = zeroed();
+            if GetWindowRect(w, &mut rc) != 0
+                && sx >= rc.left
+                && sx < rc.right
+                && sy >= rc.top
+                && sy < rc.bottom
+            {
+                target = w;
+                break;
+            }
+        }
+        w = GetWindow(w, GW_HWNDNEXT);
+    }
+    let mut guard = 0;
+    while !target.is_null() && guard < 16 {
+        let mut pt = POINT { x: sx, y: sy };
+        if ScreenToClient(target, &mut pt) == 0 {
+            break;
+        }
+        let child = ChildWindowFromPointEx(
+            target,
+            pt,
+            CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+        );
+        if child.is_null() || child == target {
+            break;
+        }
+        target = child;
+        guard += 1;
+    }
+    target
+}
+
+fn auto_scroll_target(s: &mut ScrollSession, now: Instant, cx: i32, cy: i32) -> HWND {
+    if !s.auto_target.is_null()
+        && now.duration_since(s.auto_target_ms).as_millis() < 500
+        && unsafe { IsWindow(s.auto_target) } != 0
+    {
+        return s.auto_target;
+    }
+    let t = unsafe { scroll_target_at(cx, cy) };
+    s.auto_target = t;
+    s.auto_target_ms = now;
+    t
+}
+
+/// Deliver one wheel pulse. First try a posted WM_MOUSEWHEEL (does not move
+/// the cursor or steal focus); if that has no effect the caller flips
+/// `auto_inject` and we send real wheel input instead.
+fn auto_send_wheel(s: &mut ScrollSession, delta: i32) {
+    let cx = s.region.x + s.region.w / 2;
+    let cy = s.region.y + s.region.h / 2;
+    if s.auto_inject {
+        unsafe {
+            let mut cur: POINT = zeroed();
+            let mut moved = false;
+            if GetCursorPos(&mut cur) != 0 {
+                let inside = cur.x >= s.region.x
+                    && cur.x < s.region.x + s.region.w
+                    && cur.y >= s.region.y
+                    && cur.y < s.region.y + s.region.h;
+                if !inside {
+                    moved = SetCursorPos(cx, cy) != 0;
+                }
+            }
+            let mi = MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dwExtraInfo: SYNTH_WHEEL_MARK,
+            };
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 { mi },
+            };
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            if moved {
+                let _ = SetCursorPos(cur.x, cur.y);
+            }
+        }
+    } else {
+        let now = Instant::now();
+        let target = auto_scroll_target(s, now, cx, cy);
+        if target.is_null() {
+            return;
+        }
+        let wp = ((delta as i16 as u16 as usize) << 16) as WPARAM;
+        let lp = ((((cy as i16 as u16) as usize) << 16) | ((cx as i16 as u16) as usize)) as isize;
+        if unsafe { PostMessageW(target, WM_MOUSEWHEEL, wp, lp) } == 0 {
+            s.auto_target = null_mut();
+        }
+    }
+}
+
+fn toggle_auto(s: &mut ScrollSession) {
+    if s.auto_on {
+        s.auto_on = false;
+        s.auto_done = false;
+        let _ = unsafe { KillTimer(s.bar, AUTO_TIMER_ID) };
+        s.status = format!("自动滚动已暂停 · 已拼接 {} px", s.stitcher.height());
+        s.warn = false;
+        redraw_bar(s);
+        crate::log("scroll auto: stopped");
+        return;
+    }
+    let now = Instant::now();
+    s.auto_on = true;
+    s.auto_done = false;
+    s.auto_started = now;
+    s.auto_last_motion = now;
+    s.auto_last_change = now;
+    s.auto_window_start = now;
+    s.auto_quick_samples = 1;
+    s.auto_moved_px = 0.0;
+    s.auto_total_moved = 0.0;
+    s.auto_accum_ms = 0.0;
+    s.auto_last_tick = now;
+    s.auto_inject = false;
+    s.auto_stall_since = None;
+    s.auto_target = null_mut();
+    let assumed = (s.region.h as f64 * AUTO_ASSUMED_PX_PER_NOTCH).max(48.0);
+    let target = auto_target_px_per_sec(s);
+    s.auto_pulse_interval_ms =
+        (1000.0 * assumed / target).clamp(AUTO_MIN_INTERVAL_MS, AUTO_MAX_INTERVAL_MS);
+    s.status = format!("自动滚动中 · 已拼接 {} px", s.stitcher.height());
+    s.warn = false;
+    redraw_bar(s);
+    let _ = unsafe { SetTimer(s.bar, AUTO_TIMER_ID, AUTO_TICK_MS, None) };
+    crate::log(&format!(
+        "scroll auto: started target={:.0}px/s interval={:.0}ms",
+        target, s.auto_pulse_interval_ms
+    ));
+}
+
+fn auto_pulse_tick(s: &mut ScrollSession) {
+    if !s.auto_on || s.auto_done {
+        return;
+    }
+    let now = Instant::now();
+    let dt_ms = (now.duration_since(s.auto_last_tick).as_secs_f64() * 1000.0).clamp(0.0, 50.0);
+    s.auto_last_tick = now;
+    s.auto_accum_ms += dt_ms;
+
+    // Closed-loop speed control: compare measured canvas movement with the
+    // target and nudge the wheel pulse interval.
+    let win_ms = if s.auto_quick_samples > 0 {
+        AUTO_QUICK_SAMPLE_MS
+    } else {
+        AUTO_SAMPLE_MS
+    };
+    let elapsed_ms = now.duration_since(s.auto_window_start).as_secs_f64() * 1000.0;
+    if elapsed_ms >= win_ms {
+        let moved = std::mem::take(&mut s.auto_moved_px);
+        s.auto_window_start = now;
+        let elapsed = (elapsed_ms / 1000.0).max(0.005);
+        if s.auto_quick_samples > 0 {
+            s.auto_quick_samples -= 1;
+        }
+        let target = auto_target_px_per_sec(s);
+        let since_start = now.duration_since(s.auto_started).as_millis() as u64;
+        if moved <= 0.0 {
+            // Only blame the posted-wheel path when nothing has moved at all
+            // since auto-scroll started; once the page has scrolled, a quiet
+            // window just means we reached the bottom.
+            if !s.auto_inject && s.auto_total_moved <= 0.0 && since_start > AUTO_START_GRACE_MS {
+                s.auto_inject = true;
+                s.auto_target = null_mut();
+                s.auto_last_motion = now;
+                s.auto_last_change = now;
+                crate::log("scroll auto: posted wheel had no effect, switching to SendInput");
+            }
+        } else {
+            let actual = moved / elapsed;
+            if actual < target * 0.7 {
+                s.auto_pulse_interval_ms = (s.auto_pulse_interval_ms * 0.8)
+                    .clamp(AUTO_MIN_INTERVAL_MS, AUTO_MAX_INTERVAL_MS);
+            } else if actual > target * 1.35 {
+                s.auto_pulse_interval_ms = (s.auto_pulse_interval_ms * 1.25)
+                    .clamp(AUTO_MIN_INTERVAL_MS, AUTO_MAX_INTERVAL_MS);
+            }
+        }
+    }
+
+    // Bottom detection: only after a short start grace period.
+    let since_start = now.duration_since(s.auto_started).as_millis() as u64;
+    if since_start > AUTO_START_GRACE_MS {
+        let no_motion = now.duration_since(s.auto_last_motion).as_millis() as u64;
+        let no_change = now.duration_since(s.auto_last_change).as_millis() as u64;
+        if no_motion > AUTO_BOTTOM_MS {
+            if no_change > AUTO_BOTTOM_MS {
+                crate::log("scroll auto: no movement, reached bottom");
+                s.auto_done = true;
+                s.auto_on = false;
+                s.status = format!("已滚动到底部 · 正在完成 · {} px", s.stitcher.height());
+                s.warn = false;
+                redraw_bar(s);
+                let _ = unsafe { KillTimer(s.bar, AUTO_TIMER_ID) };
+                return;
+            }
+            let stall = *s.auto_stall_since.get_or_insert(now);
+            if now.duration_since(stall).as_millis() as u64 > AUTO_CHANGE_HOLD_MS {
+                crate::log("scroll auto: content changing but not scrolling, stopping auto");
+                s.auto_on = false;
+                s.auto_stall_since = None;
+                s.warn = true;
+                s.status =
+                    format!("自动滚动已停止，请手动滚动或按 Enter 完成 · {} px", s.stitcher.height());
+                redraw_bar(s);
+                let _ = unsafe { KillTimer(s.bar, AUTO_TIMER_ID) };
+                return;
+            }
+        } else {
+            s.auto_stall_since = None;
+        }
+    }
+
+    if s.auto_accum_ms >= s.auto_pulse_interval_ms {
+        s.auto_accum_ms -= s.auto_pulse_interval_ms;
+        if s.auto_accum_ms > s.auto_pulse_interval_ms * 3.0 {
+            s.auto_accum_ms = 0.0;
+        }
+        auto_send_wheel(s, -WHEEL_NOTCH);
+    }
 }
 
 fn tick(s: &mut ScrollSession, decision: &mut Option<bool>) {
@@ -1247,23 +1560,54 @@ fn tick(s: &mut ScrollSession, decision: &mut Option<bool>) {
             return;
         }
     }
+    if s.auto_done {
+        *decision = Some(true);
+        return;
+    }
     let r = s.region;
     match capture::capture_screen(r.x, r.y, r.w, r.h) {
         Ok(frame) => {
             s.fails = 0;
             let res = s.stitcher.push_frame(&frame);
+            let now = Instant::now();
+            let moved = s.stitcher.last_moved_px();
+            match res {
+                FrameResult::Unchanged | FrameResult::Blank | FrameResult::First => {}
+                _ => s.auto_last_change = now,
+            }
+            if moved > 0 {
+                s.auto_last_motion = now;
+                s.auto_moved_px += moved as f64;
+                s.auto_total_moved += moved as f64;
+            }
             let height = s.stitcher.height();
+            let auto = s.auto_on;
+            let prefix = if auto { "自动滚动中" } else { "滚动截图中" };
             let (status, warn) = match res {
-                FrameResult::First => (format!("滚动截图中 · 已拼接 {height} px"), false),
-                FrameResult::Unchanged => (format!("等待滚动 · 已拼接 {height} px"), false),
+                FrameResult::First => (format!("{prefix} · 已拼接 {height} px"), false),
+                FrameResult::Unchanged => {
+                    if auto {
+                        (s.status.clone(), s.warn)
+                    } else {
+                        (format!("等待滚动 · 已拼接 {height} px"), false)
+                    }
+                }
                 FrameResult::Down(n) | FrameResult::Up(n) => {
-                    if n > 0 {
-                        (format!("滚动截图中 · 已拼接 {height} px"), false)
+                    if n > 0 || auto {
+                        (format!("{prefix} · 已拼接 {height} px"), false)
                     } else {
                         (format!("回看已截区域 · 已拼接 {height} px"), false)
                     }
                 }
-                FrameResult::TooFast => (format!("滚动过快，请放慢一点 · {height} px"), true),
+                FrameResult::TooFast => {
+                    if auto {
+                        s.auto_pulse_interval_ms = (s.auto_pulse_interval_ms * 1.25)
+                            .clamp(AUTO_MIN_INTERVAL_MS, AUTO_MAX_INTERVAL_MS);
+                        (format!("自动滚动过快，正在减速 · {height} px"), true)
+                    } else {
+                        (format!("滚动过快，请放慢一点 · {height} px"), true)
+                    }
+                }
                 FrameResult::Blank => (format!("画面缺少细节，无法对齐 · {height} px"), true),
                 FrameResult::Full => {
                     *decision = Some(true);
@@ -1292,6 +1636,7 @@ fn end_session(ok: bool) {
     };
     unsafe {
         KillTimer(s.bar, TIMER_ID);
+        KillTimer(s.bar, AUTO_TIMER_ID);
         for e in s.edges {
             if !e.is_null() {
                 DestroyWindow(e);
@@ -1379,7 +1724,9 @@ unsafe extern "system" fn bar_wndproc(
             }
             WM_MOUSEMOVE => {
                 let (x, y) = cursor_pos(lparam);
-                let hover = if s.btn_finish.contains(x, y) {
+                let hover = if s.btn_auto.contains(x, y) {
+                    Some(2)
+                } else if s.btn_finish.contains(x, y) {
                     Some(0)
                 } else if s.btn_cancel.contains(x, y) {
                     Some(1)
@@ -1393,7 +1740,9 @@ unsafe extern "system" fn bar_wndproc(
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = cursor_pos(lparam);
-                if s.btn_finish.contains(x, y) {
+                if s.btn_auto.contains(x, y) {
+                    toggle_auto(s);
+                } else if s.btn_finish.contains(x, y) {
                     decision = Some(true);
                 } else if s.btn_cancel.contains(x, y) {
                     decision = Some(false);
@@ -1405,6 +1754,8 @@ unsafe extern "system" fn bar_wndproc(
             WM_TIMER => {
                 if wparam == TIMER_ID {
                     tick(s, &mut decision);
+                } else if wparam == AUTO_TIMER_ID {
+                    auto_pulse_tick(s);
                 }
             }
             _ => {}
@@ -1431,6 +1782,7 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
     let region = IRect::new(rx, ry, rw, rh);
     register_classes();
     let (btn_finish, btn_cancel) = bar_buttons();
+    let btn_auto = bar_auto_button();
 
     // Place the bar outside the captured region whenever the screen allows it,
     // so it never ends up in the stitched frames.
@@ -1507,6 +1859,7 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             crate::log("scroll: failed to create control bar");
             return;
         }
+        let now = Instant::now();
         let session = ScrollSession {
             bar,
             edges,
@@ -1518,8 +1871,25 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             warn: false,
             hover: None,
             fails: 0,
+            btn_auto,
             btn_finish,
             btn_cancel,
+            auto_on: false,
+            auto_done: false,
+            auto_started: now,
+            auto_last_motion: now,
+            auto_last_change: now,
+            auto_window_start: now,
+            auto_moved_px: 0.0,
+            auto_total_moved: 0.0,
+            auto_quick_samples: 0,
+            auto_accum_ms: 0.0,
+            auto_last_tick: now,
+            auto_pulse_interval_ms: 180.0,
+            auto_inject: false,
+            auto_stall_since: None,
+            auto_target: null_mut(),
+            auto_target_ms: now,
         };
         SCROLL.with(|c| *c.borrow_mut() = Some(session));
         SetWindowPos(
@@ -1747,9 +2117,13 @@ mod tests {
     #[test]
     fn bar_buttons_stay_inside_the_bar() {
         let (finish, cancel) = bar_buttons();
+        let auto = bar_auto_button();
+        assert!(auto.x >= 0 && auto.right() < finish.x);
         assert!(finish.x >= 0 && finish.right() < cancel.x);
         assert!(cancel.right() <= BAR_W - 6);
         assert_eq!(finish.y, cancel.y);
         assert_eq!(finish.w, 36);
+        assert_eq!(auto.y, finish.y);
+        assert_eq!(auto.w, 36);
     }
 }

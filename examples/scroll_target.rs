@@ -108,6 +108,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, _lparam:
             UpdateWindow(hwnd);
             0
         }
+        WM_MOUSEWHEEL => {
+            // With SCROLL_TARGET_IGNORE_POSTED=1 only real (SendInput) wheel
+            // input is accepted, simulating apps that drop posted messages.
+            if std::env::var("SCROLL_TARGET_IGNORE_POSTED").is_ok() && GetMessageExtraInfo() == 0 {
+                return 0;
+            }
+            // Negative delta (wheel down) scrolls the document down, like a real app.
+            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let notches = -delta / 120;
+            let max = (CONTENT_H - VIEW_H) as i32;
+            let pos = (SCROLL_POS.load(Ordering::SeqCst) + notches * LINE_STEP).clamp(0, max);
+            SCROLL_POS.store(pos, Ordering::SeqCst);
+            InvalidateRect(hwnd, null_mut(), 0);
+            UpdateWindow(hwnd);
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
