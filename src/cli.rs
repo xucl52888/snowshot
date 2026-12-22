@@ -37,6 +37,8 @@ pub struct CliOptions {
     pub duration: Option<u32>,
     /// Recording encoder preference: "software" | "auto".
     pub encoder: Option<String>,
+    /// Recording constant QP (0 = disable, 1-51 = constant QP value).
+    pub qp: Option<u32>,
     pub help: bool,
     pub version: bool,
 }
@@ -53,6 +55,7 @@ impl Default for CliOptions {
             fps: None,
             duration: None,
             encoder: None,
+            qp: None,
             help: false,
             version: false,
         }
@@ -80,6 +83,8 @@ pub struct RunOptions {
     pub record_secs: u32,
     /// Recording encoder preference override ("software" | "auto").
     pub encoder: Option<String>,
+    /// Recording constant QP override (0 = disable, 1-51).
+    pub qp: Option<u32>,
 }
 
 impl From<&CliOptions> for RunOptions {
@@ -96,6 +101,7 @@ impl From<&CliOptions> for RunOptions {
             fps: o.fps,
             record_secs: o.duration.unwrap_or(0),
             encoder: o.encoder.clone(),
+            qp: o.qp,
         }
     }
 }
@@ -120,6 +126,7 @@ pub fn usage() -> &'static str {
       --fps <N>           录屏帧率（默认 20，范围 5–60）
       --duration <SEC>    录屏时长上限（秒，0 = 不限）；到点自动保存
       --encoder <MODE>    录屏编码器：auto（默认，优先使用硬件编码器，画质更好）| software（强制软件编码）
+      --qp <N>            录屏恒定 QP（1–51，默认 10，越小越清晰/体积越大；0 = 关闭恒定 QP）
       --mode <MODE>       region | fullscreen | primary | scroll | record
       --ocr               文字识别：输出识别文本而非图片（配合 --output 写入 UTF-8 文本文件，
                           未指定 --output 时打印到标准输出）；由 Windows.Media.Ocr 提供
@@ -175,6 +182,14 @@ fn parse_encoder(s: &str) -> Result<String, String> {
     }
 }
 
+fn parse_qp(s: &str) -> Result<u32, String> {
+    let n: u32 = s.parse().map_err(|_| format!("无效的 QP 值: {s}"))?;
+    if n > 51 {
+        return Err(format!("QP 需在 0–51 之间: {s}"));
+    }
+    Ok(n)
+}
+
 /// Parse CLI arguments (without argv[0]). Empty slice is not an error here;
 /// the caller decides whether no arguments means tray mode.
 pub fn parse(args: &[String]) -> Result<CliOptions, String> {
@@ -224,6 +239,10 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                 let v = take_value(args, &mut i, "--encoder")?;
                 o.encoder = Some(parse_encoder(&v)?);
             }
+            "--qp" => {
+                let v = take_value(args, &mut i, "--qp")?;
+                o.qp = Some(parse_qp(&v)?);
+            }
             _ => {
                 if let Some(v) = a.strip_prefix("--output=") {
                     if v.is_empty() {
@@ -251,6 +270,8 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                     o.duration = Some(n);
                 } else if let Some(v) = a.strip_prefix("--encoder=") {
                     o.encoder = Some(parse_encoder(v)?);
+                } else if let Some(v) = a.strip_prefix("--qp=") {
+                    o.qp = Some(parse_qp(v)?);
                 } else {
                     return Err(format!("未知参数: {a}"));
                 }
@@ -295,6 +316,7 @@ mod tests {
                 fps: None,
                 record_secs: 0,
                 encoder: None,
+                qp: None,
             }
         );
     }
@@ -391,6 +413,17 @@ mod tests {
         let o = p(&["--record", "--encoder", "sw"]).unwrap();
         assert_eq!(o.encoder.as_deref(), Some("software"));
         assert!(p(&["--encoder", "bogus"]).is_err());
+
+        // constant QP
+        let o = p(&["--record", "--qp", "22"]).unwrap();
+        assert_eq!(o.qp, Some(22));
+        assert_eq!(RunOptions::from(&o).qp, Some(22));
+        let o = p(&["--record", "--qp=0"]).unwrap();
+        assert_eq!(o.qp, Some(0));
+        let o = p(&["--record", "--qp", "51"]).unwrap();
+        assert_eq!(o.qp, Some(51));
+        assert!(p(&["--qp", "52"]).is_err());
+        assert!(p(&["--qp", "abc"]).is_err());
 
         // bounds
         assert!(p(&["--fps", "4"]).is_err());

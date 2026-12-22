@@ -6,6 +6,7 @@
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
@@ -18,6 +19,10 @@ struct Img {
     h: i32,
     bgra: Vec<u8>,
 }
+
+/// Vertical scroll offset used when TARGET_SCROLL=1 (px, wraps around).
+static SCROLL_Y: AtomicI32 = AtomicI32::new(0);
+const SCROLL_STEP: i32 = 12;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -40,21 +45,19 @@ fn paint(hwnd: HWND, img: &Img) {
             },
             bmiColors: [zeroed(); 1],
         };
+        let off = SCROLL_Y.load(Ordering::Relaxed).clamp(0, img.h - 1);
+        let src = img.bgra.as_ptr() as *const c_void;
+        // Top part: rows [off..h) drawn at y=0.
+        let h1 = img.h - off;
         StretchDIBits(
-            hdc,
-            0,
-            0,
-            img.w,
-            img.h,
-            0,
-            0,
-            img.w,
-            img.h,
-            img.bgra.as_ptr() as *const c_void,
-            &bmi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
+            hdc, 0, 0, img.w, h1, 0, off, img.w, h1, src, &bmi, DIB_RGB_COLORS, SRCCOPY,
         );
+        if off > 0 {
+            // Wrapped bottom part: rows [0..off) drawn at y=h1.
+            StretchDIBits(
+                hdc, 0, h1, img.w, off, 0, 0, img.w, off, src, &bmi, DIB_RGB_COLORS, SRCCOPY,
+            );
+        }
         EndPaint(hwnd, &ps);
     }
 }
@@ -65,6 +68,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let img = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Img;
             if !img.is_null() {
                 paint(hwnd, &*img);
+            }
+            0
+        }
+        WM_TIMER => {
+            let img = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Img;
+            if !img.is_null() {
+                let h = (*img).h;
+                let mut v = SCROLL_Y.load(Ordering::Relaxed) + SCROLL_STEP;
+                if v >= h {
+                    v = 0;
+                }
+                SCROLL_Y.store(v, Ordering::Relaxed);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
@@ -128,6 +144,9 @@ fn main() {
         );
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, img as *const Img as isize);
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+        if std::env::var("TARGET_SCROLL").is_ok() {
+            SetTimer(hwnd, 1, 100, None);
+        }
         println!("image_target ready at ({x},{y}) {w}x{h}");
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

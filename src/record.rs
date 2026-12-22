@@ -8,7 +8,8 @@
 //! over an mpsc channel.
 
 use std::cell::RefCell;
-use std::mem::zeroed;
+use std::ffi::c_void;
+use std::mem::{zeroed, ManuallyDrop};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +18,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
-use windows::core::{HSTRING, Interface};
+use windows::core::{GUID, HSTRING, Interface};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, EndPaint, HBRUSH, PAINTSTRUCT};
@@ -163,6 +165,76 @@ struct RecordSpec {
     /// Allow hardware MFTs; false keeps the Microsoft software H.264 encoder
     /// which gives noticeably crisper text at the same bitrate.
     prefer_hardware: bool,
+    /// Constant QP (1-51) for the encoder; 0 disables constant QP.
+    qp: u32,
+}
+
+/// Build a `VT_UI4` VARIANT for ICodecAPI::SetValue.
+fn variant_u32(value: u32) -> VARIANT {
+    let mut var = VARIANT::default();
+    var.Anonymous.Anonymous = ManuallyDrop::new(VARIANT_0_0 {
+        vt: VT_UI4,
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: VARIANT_0_0_0 { ulVal: value },
+    });
+    var
+}
+
+/// Tune the encoder MFT behind `stream` through ICodecAPI. Constant QP
+/// (MinQP == MaxQP) keeps text crisp and stops encoders from dropping
+/// "erase old content" residuals when a window is dragged; encoders that do
+/// not accept QP bounds fall back to quality/VBR hints. Media-type attributes
+/// (SetInputMediaType's parameter bag) are not honored by every encoder — the
+/// ICodecAPI service is the documented path.
+unsafe fn configure_codec(writer: &IMFSinkWriter, stream: u32, spec: &RecordSpec) {
+    if spec.qp == 0 {
+        crate::log("record: constant QP disabled (bitrate mode)");
+        return;
+    }
+    let mut raw: *mut c_void = null_mut();
+    if writer
+        .GetServiceForStream(stream, &GUID::from_u128(0), &ICodecAPI::IID, &mut raw)
+        .is_err()
+        || raw.is_null()
+    {
+        crate::log("record: ICodecAPI unavailable on encoder");
+        return;
+    }
+    let codec: ICodecAPI = ICodecAPI::from_raw(raw);
+    let set = |api: &GUID, value: u32| -> bool {
+        let var = variant_u32(value);
+        codec.SetValue(api, &var).is_ok()
+    };
+    let qp = spec.qp.clamp(1, 51);
+    // Bitrate fuse: CQP lets the bitrate float with content, so cap pathological
+    // scenes (screen flashes, big gradients) at 8x the nominal target.
+    let max_bps = ((spec.bitrate as u64) * 8).min(120_000_000) as u32;
+    let _ = set(&CODECAPI_AVEncCommonQualityVsSpeed, 100);
+    let _ = set(&CODECAPI_AVEncCommonMaxBitRate, max_bps);
+
+    // Do NOT switch to quality rate-control mode before setting QP: on the
+    // AMD AMF encoder that makes MinQP/MaxQP silently ignored. Set the QP
+    // bounds directly — MinQP == MaxQP is constant QP.
+    let min_ok = set(&CODECAPI_AVEncVideoMinQP, qp);
+    let max_ok = set(&CODECAPI_AVEncVideoMaxQP, qp);
+    if min_ok && max_ok {
+        crate::log(&format!("record: constant QP={qp}"));
+        return;
+    }
+
+    // Encoder rejected QP bounds (e.g. some software/older MFTs): fall back to
+    // unconstrained VBR with 3x mean bitrate and a 1s VBV buffer so residual
+    // updates (erasing old content) are coded instead of ghosting.
+    crate::log("record: encoder rejected QP bounds, using VBR fallback");
+    let _ = set(
+        &CODECAPI_AVEncCommonRateControlMode,
+        eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+    );
+    let triple = ((spec.bitrate as u64) * 3).min(120_000_000) as u32;
+    let _ = set(&CODECAPI_AVEncCommonMeanBitRate, triple);
+    let _ = set(&CODECAPI_AVEncCommonBufferSize, triple);
 }
 
 fn werr<E: std::fmt::Display>(e: E) -> String {
@@ -230,6 +302,7 @@ fn open_writer(
         writer
             .SetInputMediaType(stream, &in_type, None::<&IMFAttributes>)
             .map_err(|e| format!("编码器不接受 NV12 输入: {e}"))?;
+        configure_codec(&writer, stream, spec);
         writer
             .BeginWriting()
             .map_err(|e| format!("BeginWriting 失败: {e}"))?;
@@ -907,6 +980,7 @@ pub fn start(region: IRect) {
         None => cfg.record_encoder == "auto",
     };
     let spec_bitrate = default_bitrate(region.w as u32, region.h as u32, fps);
+    let qp = run.qp.unwrap_or(cfg.record_qp).min(51);
     let ctl = Arc::new(WorkerControl::default());
     let (tx, rx) = mpsc::channel::<WorkerResult>();
     let spec = RecordSpec {
@@ -916,6 +990,7 @@ pub fn start(region: IRect) {
         max_secs: run.record_secs,
         bitrate: spec_bitrate,
         prefer_hardware,
+        qp,
     };
     let ctl_worker = Arc::clone(&ctl);
     std::thread::spawn(move || worker_entry(spec, ctl_worker, tx));
@@ -1008,7 +1083,7 @@ pub fn start(region: IRect) {
         }
     });
     crate::log(&format!(
-        "record start region {}x{} at ({},{}) fps={} max_secs={} bitrate={} encoder={} out={}",
+        "record start region {}x{} at ({},{}) fps={} max_secs={} bitrate={} qp={} encoder={} out={}",
         region.w,
         region.h,
         region.x,
@@ -1016,6 +1091,7 @@ pub fn start(region: IRect) {
         fps,
         run.record_secs,
         spec_bitrate,
+        qp,
         if prefer_hardware { "auto" } else { "software" },
         output.display()
     ));

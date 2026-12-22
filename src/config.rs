@@ -23,6 +23,9 @@ pub struct Config {
     /// Screen recorder encoder: "auto" (default, allow a hardware encoder when
     /// one is available) or "software" (force the Microsoft software encoder).
     pub record_encoder: String,
+    /// Screen recorder constant QP (1-51, default 10); 0 disables constant QP
+    /// and falls back to plain bitrate-based rate control.
+    pub record_qp: u32,
 }
 
 impl Default for Config {
@@ -35,6 +38,7 @@ impl Default for Config {
             text_size_px: 22.0,
             history_limit: 30,
             record_encoder: "auto".to_string(),
+            record_qp: 10,
         }
     }
 }
@@ -53,6 +57,9 @@ pub fn parse(text: &str) -> Config {
                 "software" | "sw" => "software".to_string(),
                 _ => "auto".to_string(),
             };
+            if c.record_qp > 51 {
+                c.record_qp = 10;
+            }
             c
         })
         .unwrap_or_default()
@@ -177,6 +184,15 @@ mod tests {
         assert_eq!(parse(r#"{ "record_encoder": "software" }"#).record_encoder, "software");
         assert_eq!(parse(r#"{ "record_encoder": "SW" }"#).record_encoder, "software");
         assert_eq!(parse(r#"{ "record_encoder": "bogus" }"#).record_encoder, "auto");
+    }
+
+    #[test]
+    fn record_qp_is_sane() {
+        assert_eq!(parse("{}").record_qp, 10);
+        assert_eq!(parse(r#"{ "record_qp": 0 }"#).record_qp, 0);
+        assert_eq!(parse(r#"{ "record_qp": 22 }"#).record_qp, 22);
+        assert_eq!(parse(r#"{ "record_qp": 51 }"#).record_qp, 51);
+        assert_eq!(parse(r#"{ "record_qp": 52 }"#).record_qp, 10);
     }
 
     #[test]
