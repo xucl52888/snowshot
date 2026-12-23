@@ -62,8 +62,115 @@ pub const MOSAIC_BRUSH: f32 = 30.0;
 
 pub const NUMBER_RADIUS: f32 = 14.0;
 pub const NUMBER_FONT_PX: f32 = 15.0;
-/// Alpha applied to the highlighter stroke.
+/// Alpha applied to the highlighter stroke (default "medium").
 pub const HIGHLIGHT_ALPHA: u8 = 96;
+
+/// Per-shape styling chosen in the contextual property bar. One flat struct
+/// keeps `Shape` cheap to copy and lets every tool remember its own options
+/// (each overlay session keeps one `ShapeStyle` per tool).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapeStyle {
+    /// Rect / Ellipse fill: 0 outline, 1 soft (≈33%), 2 solid (≈92%).
+    pub fill: u8,
+    /// Rect: rounded corners.
+    pub round: bool,
+    /// Dashed stroke (rect / ellipse / line / arrow / pen).
+    pub dashed: bool,
+    /// Arrow head: 0 normal, 1 large, 2 double.
+    pub arrow_head: u8,
+    /// Pen caps: 0 round, 1 square.
+    pub cap: u8,
+    /// Highlighter strength: 0 light, 1 medium, 2 strong.
+    pub opacity: u8,
+    /// Mosaic block size: 0 fine (8px), 1 medium (12px), 2 coarse (18px).
+    pub strength: u8,
+    /// Number badge size: 0 small, 1 medium, 2 large.
+    pub number_size: u8,
+    /// Text size bucket: 0 small (16px), 1 medium (22px), 2 large (30px).
+    pub text_size: u8,
+    /// Text weight (true = bold).
+    pub bold: bool,
+}
+
+impl Default for ShapeStyle {
+    fn default() -> Self {
+        Self {
+            fill: 0,
+            round: false,
+            dashed: false,
+            arrow_head: 0,
+            cap: 0,
+            opacity: 1,
+            strength: 1,
+            number_size: 1,
+            text_size: 1,
+            bold: false,
+        }
+    }
+}
+
+impl ShapeStyle {
+    /// Fill alpha for rect / ellipse; 0 = no fill.
+    pub fn fill_alpha(&self) -> u8 {
+        match self.fill {
+            1 => 84,
+            2 => 235,
+            _ => 0,
+        }
+    }
+
+    pub fn highlight_alpha(&self) -> u8 {
+        match self.opacity {
+            0 => 64,
+            2 => 144,
+            _ => HIGHLIGHT_ALPHA,
+        }
+    }
+
+    pub fn mosaic_block(&self) -> i32 {
+        match self.strength {
+            0 => 8,
+            2 => 18,
+            _ => MOSAIC_BLOCK,
+        }
+    }
+
+    pub fn number_scale(&self) -> f32 {
+        match self.number_size {
+            0 => 0.78,
+            2 => 1.34,
+            _ => 1.0,
+        }
+    }
+
+    /// Default text size in px for the chosen bucket.
+    pub fn text_px(&self) -> f32 {
+        match self.text_size {
+            0 => 16.0,
+            2 => 30.0,
+            _ => 22.0,
+        }
+    }
+
+    pub fn text_weight(&self) -> u32 {
+        if self.bold {
+            700
+        } else {
+            400
+        }
+    }
+
+    /// Closest text size bucket for an arbitrary pixel height.
+    pub fn text_size_index_for(px: f32) -> u8 {
+        if px <= 18.0 {
+            0
+        } else if px >= 26.0 {
+            2
+        } else {
+            1
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShapeKind {
@@ -83,6 +190,7 @@ pub struct Shape {
     pub kind: ShapeKind,
     pub color: Rgba,
     pub width: f32,
+    pub style: ShapeStyle,
 }
 
 impl Shape {
@@ -91,6 +199,7 @@ impl Shape {
             kind: ShapeKind::Rect { x0, y0, x1, y1 },
             color,
             width,
+            style: ShapeStyle::default(),
         }
     }
 
@@ -99,6 +208,7 @@ impl Shape {
             kind: ShapeKind::Ellipse { x0, y0, x1, y1 },
             color,
             width,
+            style: ShapeStyle::default(),
         }
     }
 
@@ -107,6 +217,7 @@ impl Shape {
             kind: ShapeKind::Line { x0, y0, x1, y1 },
             color,
             width,
+            style: ShapeStyle::default(),
         }
     }
 
@@ -115,6 +226,7 @@ impl Shape {
             kind: ShapeKind::Arrow { x0, y0, x1, y1 },
             color,
             width,
+            style: ShapeStyle::default(),
         }
     }
 
@@ -123,6 +235,7 @@ impl Shape {
             kind: ShapeKind::Pen { points },
             color,
             width,
+            style: ShapeStyle::default(),
         }
     }
 
@@ -131,6 +244,7 @@ impl Shape {
             kind: ShapeKind::Highlight { points },
             color,
             width,
+            style: ShapeStyle::default(),
         }
     }
 
@@ -139,6 +253,7 @@ impl Shape {
             kind: ShapeKind::Mosaic { points },
             color: [255, 255, 255, 255],
             width: MOSAIC_BRUSH,
+            style: ShapeStyle::default(),
         }
     }
 
@@ -152,6 +267,7 @@ impl Shape {
             },
             color,
             width: 0.0,
+            style: ShapeStyle::default(),
         }
     }
 
@@ -160,7 +276,14 @@ impl Shape {
             kind: ShapeKind::Number { x, y, n },
             color,
             width: 0.0,
+            style: ShapeStyle::default(),
         }
+    }
+
+    /// Attach a style (builder style, used when a shape is created).
+    pub fn styled(mut self, style: ShapeStyle) -> Self {
+        self.style = style;
+        self
     }
 
     /// Affine transform about `(ax, ay)`: scale by `(sx, sy)` then translate by `(dx, dy)`.
@@ -206,6 +329,7 @@ impl Shape {
             kind,
             color: self.color,
             width: self.width,
+            style: self.style,
         }
     }
 }

@@ -6,13 +6,12 @@ use std::collections::HashSet;
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, IntRect, LineCap, LineJoin,
     LinearGradient, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point, Rect, SpreadMode, Stroke,
-    Transform,
+    StrokeDash, Transform,
 };
 
 use crate::geom::{handle_point, IRect, ALL_HANDLES};
 use crate::model::{
-    Rgba, Shape, ShapeKind, Tool, HIGHLIGHT_ALPHA, MOSAIC_BLOCK, NUMBER_FONT_PX, NUMBER_RADIUS,
-    STROKE_WIDTHS,
+    Rgba, Shape, ShapeKind, ShapeStyle, Tool, NUMBER_FONT_PX, NUMBER_RADIUS, STROKE_WIDTHS,
 };
 use crate::text::{self, TextMask};
 use crate::theme;
@@ -320,25 +319,54 @@ pub fn draw_shapes(
 }
 
 fn draw_shape(pix: &mut Pixmap, shape: &Shape, tx: f32, ty: f32, base: &Pixmap) {
+    let style = shape.style;
     match &shape.kind {
         ShapeKind::Rect { x0, y0, x1, y1 } => {
-            let r = norm_rect(*x0 + tx, *y0 + ty, *x1 + tx, *y1 + ty);
-            if let Some(r) = r {
-                let path = PathBuilder::from_rect(r);
-                stroke_round_poly(pix, &path, shape.width, shape.color);
+            let Some(r) = norm_rect(*x0 + tx, *y0 + ty, *x1 + tx, *y1 + ty) else {
+                return;
+            };
+            let rad = if style.round {
+                (r.width().min(r.height()) * 0.20).clamp(6.0, 36.0)
+            } else {
+                0.0
+            };
+            let Some(path) = rounded_rect_at(r, rad) else {
+                return;
+            };
+            let fa = style.fill_alpha();
+            if fa > 0 {
+                fill_path(
+                    pix,
+                    &path,
+                    [shape.color[0], shape.color[1], shape.color[2], fa],
+                );
             }
+            stroke_styled(pix, &path, shape.width, shape.color, style.dashed, false);
         }
         ShapeKind::Ellipse { x0, y0, x1, y1 } => {
-            if let Some(r) = norm_rect(*x0 + tx, *y0 + ty, *x1 + tx, *y1 + ty) {
-                if let Some(path) = PathBuilder::from_oval(r) {
-                    stroke_round_poly(pix, &path, shape.width, shape.color);
-                }
+            let Some(r) = norm_rect(*x0 + tx, *y0 + ty, *x1 + tx, *y1 + ty) else {
+                return;
+            };
+            let Some(path) = PathBuilder::from_oval(r) else {
+                return;
+            };
+            let fa = style.fill_alpha();
+            if fa > 0 {
+                fill_path(
+                    pix,
+                    &path,
+                    [shape.color[0], shape.color[1], shape.color[2], fa],
+                );
             }
+            stroke_styled(pix, &path, shape.width, shape.color, style.dashed, false);
         }
         ShapeKind::Line { x0, y0, x1, y1 } => {
-            let (x0, y0) = (*x0 + tx, *y0 + ty);
-            let (x1, y1) = (*x1 + tx, *y1 + ty);
-            stroke_poly(pix, &[(x0, y0), (x1, y1)], false, shape.width, shape.color);
+            let mut pb = PathBuilder::new();
+            pb.move_to(*x0 + tx, *y0 + ty);
+            pb.line_to(*x1 + tx, *y1 + ty);
+            if let Some(path) = pb.finish() {
+                stroke_styled(pix, &path, shape.width, shape.color, style.dashed, false);
+            }
         }
         ShapeKind::Arrow { x0, y0, x1, y1 } => {
             let (x0, y0) = (*x0 + tx, *y0 + ty);
@@ -351,8 +379,22 @@ fn draw_shape(pix: &mut Pixmap, shape: &Shape, tx: f32, ty: f32, base: &Pixmap) 
             }
             let ux = dx / len;
             let uy = dy / len;
-            let head_len = (shape.width * 4.2).max(12.0).min(len);
-            let head_half = head_len * 0.52;
+            let big = style.arrow_head == 1;
+            let head_len = if big {
+                (shape.width * 6.0).max(20.0).min(len)
+            } else {
+                (shape.width * 4.2).max(12.0).min(len)
+            };
+            let head_half = if big {
+                head_len * 0.48
+            } else {
+                head_len * 0.52
+            };
+            let shaft_w = if big {
+                (shape.width * 1.15).max(shape.width + 0.5)
+            } else {
+                shape.width
+            };
             let bx = x1 - ux * head_len;
             let by = y1 - uy * head_len;
 
@@ -361,18 +403,27 @@ fn draw_shape(pix: &mut Pixmap, shape: &Shape, tx: f32, ty: f32, base: &Pixmap) 
             pb.move_to(x0, y0);
             pb.line_to(bx, by);
             if let Some(path) = pb.finish() {
-                stroke_round_poly(pix, &path, shape.width, shape.color);
+                stroke_styled(pix, &path, shaft_w, shape.color, style.dashed, false);
             }
-            // head
-            fill_poly(
-                pix,
-                &[
-                    (x1, y1),
-                    (bx - uy * head_half, by + ux * head_half),
-                    (bx + uy * head_half, by - ux * head_half),
-                ],
-                shape.color,
-            );
+            // head(s)
+            let mut head = |tip: (f32, f32), dir: (f32, f32)| {
+                let (tx_, ty_) = tip;
+                let (dx_, dy_) = dir;
+                let b = (tx_ - dx_ * head_len, ty_ - dy_ * head_len);
+                fill_poly(
+                    pix,
+                    &[
+                        (tx_, ty_),
+                        (b.0 - dy_ * head_half, b.1 + dx_ * head_half),
+                        (b.0 + dy_ * head_half, b.1 - dx_ * head_half),
+                    ],
+                    shape.color,
+                );
+            };
+            head((x1, y1), (ux, uy));
+            if style.arrow_head == 2 {
+                head((x0, y0), (-ux, -uy));
+            }
         }
         ShapeKind::Pen { points } => {
             if points.is_empty() {
@@ -394,17 +445,30 @@ fn draw_shape(pix: &mut Pixmap, shape: &Shape, tx: f32, ty: f32, base: &Pixmap) 
                 pb.line_to(p.0 + tx, p.1 + ty);
             }
             if let Some(path) = pb.finish() {
-                stroke_round_poly(pix, &path, shape.width, shape.color);
+                stroke_styled(
+                    pix,
+                    &path,
+                    shape.width,
+                    shape.color,
+                    style.dashed,
+                    style.cap == 1,
+                );
             }
         }
-        ShapeKind::Highlight { points } => draw_highlight(pix, points, shape.width, shape.color, tx, ty),
-        ShapeKind::Mosaic { points } => draw_mosaic(pix, points, shape.width, tx, ty, base),
+        ShapeKind::Highlight { points } => {
+            draw_highlight(pix, points, shape.width, shape.color, tx, ty, style.highlight_alpha())
+        }
+        ShapeKind::Mosaic { points } => {
+            draw_mosaic(pix, points, shape.width, tx, ty, base, style.mosaic_block())
+        }
         ShapeKind::Text { x, y, text, px } => {
-            if let Some(mask) = text::rasterize_cached(text, *px) {
+            if let Some(mask) = text::rasterize_cached_weight(text, *px, style.text_weight()) {
                 blend_mask(pix, &mask, (*x + tx) as i32, (*y + ty) as i32, shape.color);
             }
         }
-        ShapeKind::Number { x, y, n } => draw_number(pix, *x + tx, *y + ty, *n, shape.color),
+        ShapeKind::Number { x, y, n } => {
+            draw_number(pix, *x + tx, *y + ty, *n, shape.color, style.number_scale())
+        }
     }
 }
 
@@ -420,11 +484,12 @@ fn draw_highlight(
     color: Rgba,
     tx: f32,
     ty: f32,
+    alpha: u8,
 ) {
     if points.is_empty() {
         return;
     }
-    let c = [color[0], color[1], color[2], HIGHLIGHT_ALPHA];
+    let c = [color[0], color[1], color[2], alpha];
     let w = highlight_width(stroke);
     if points.len() == 1 {
         fill_circle(pix, points[0].0 + tx, points[0].1 + ty, w * 0.5, c);
@@ -444,12 +509,14 @@ fn luminance(c: Rgba) -> f32 {
     0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32
 }
 
-fn draw_number(pix: &mut Pixmap, cx: f32, cy: f32, n: u32, color: Rgba) {
+fn draw_number(pix: &mut Pixmap, cx: f32, cy: f32, n: u32, color: Rgba, scale: f32) {
+    let radius = NUMBER_RADIUS * scale;
+    let font_px = NUMBER_FONT_PX * scale;
     // White halo keeps the badge readable on any background.
-    fill_circle(pix, cx, cy, NUMBER_RADIUS + 1.5, [255, 255, 255, 235]);
-    fill_circle(pix, cx, cy, NUMBER_RADIUS, [color[0], color[1], color[2], 255]);
+    fill_circle(pix, cx, cy, radius + 1.5, [255, 255, 255, 235]);
+    fill_circle(pix, cx, cy, radius, [color[0], color[1], color[2], 255]);
     let label = n.to_string();
-    if let Some(mask) = text::rasterize_cached(&label, NUMBER_FONT_PX) {
+    if let Some(mask) = text::rasterize_semibold(&label, font_px) {
         let fg = if luminance(color) > 150.0 {
             [17, 17, 17, 255]
         } else {
@@ -511,20 +578,60 @@ pub fn hit_shape(shape: &Shape, px: f32, py: f32, tol: f32) -> bool {
             polyline_hit(points, highlight_width(shape.width) * 0.5 + tol, px, py)
         }
         ShapeKind::Mosaic { points } => polyline_hit(points, shape.width * 0.5 + tol, px, py),
-        ShapeKind::Text { x, y, text, px: size } => match text::rasterize_cached(text, *size) {
+        ShapeKind::Text { x, y, text, px: size } => {
+            match text::rasterize_cached_weight(text, *size, shape.style.text_weight()) {
             Some(mask) => {
                 px >= *x - tol
                     && px <= *x + mask.width as f32 + tol
                     && py >= *y - tol
                     && py <= *y + mask.height as f32 + tol
             }
-            None => false,
-        },
+                None => false,
+            }
+        }
         ShapeKind::Number { x, y, .. } => {
             let dx = px - *x;
             let dy = py - *y;
-            dx * dx + dy * dy <= (NUMBER_RADIUS + tol) * (NUMBER_RADIUS + tol)
+            let r = NUMBER_RADIUS * shape.style.number_scale() + tol;
+            dx * dx + dy * dy <= r * r
         }
+    }
+}
+
+fn fill_path(pix: &mut Pixmap, path: &Path, rgba: Rgba) {
+    pix.fill_path(path, &solid(rgba), FillRule::Winding, Transform::identity(), None);
+}
+
+/// Stroke a path with optional dash pattern and square caps.
+fn stroke_styled(
+    pix: &mut Pixmap,
+    path: &Path,
+    width: f32,
+    rgba: Rgba,
+    dashed: bool,
+    square_cap: bool,
+) {
+    let w = width.max(1.0);
+    let stroke = Stroke {
+        width: w,
+        line_cap: if square_cap { LineCap::Butt } else { LineCap::Round },
+        line_join: LineJoin::Round,
+        dash: if dashed {
+            StrokeDash::new(vec![(w * 2.8).max(7.0), (w * 2.1).max(6.0)], 0.0)
+        } else {
+            None
+        },
+        ..Stroke::default()
+    };
+    pix.stroke_path(path, &solid(rgba), &stroke, Transform::identity(), None);
+}
+
+/// Rounded rect path, or a plain rect path when radius is ~0.
+fn rounded_rect_at(r: Rect, rad: f32) -> Option<Path> {
+    if rad > 0.5 {
+        rounded_rect_path(r.x(), r.y(), r.width(), r.height(), rad)
+    } else {
+        Some(PathBuilder::from_rect(r))
     }
 }
 
@@ -548,6 +655,7 @@ fn norm_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Option<Rect> {
     Rect::from_ltrb(l, t, l + w, t + h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_mosaic(
     pix: &mut Pixmap,
     points: &[(f32, f32)],
@@ -555,12 +663,12 @@ fn draw_mosaic(
     tx: f32,
     ty: f32,
     base: &Pixmap,
+    block: i32,
 ) {
     if points.is_empty() {
         return;
     }
     let radius = (width * 0.5).max(4.0);
-    let block = MOSAIC_BLOCK;
     let block_f = block as f32;
     let mut blocks: HashSet<(i32, i32)> = HashSet::new();
 
@@ -895,6 +1003,311 @@ pub fn layout_width_panel(tb: &Toolbar, screen_w: i32, screen_h: i32) -> Panel {
 
 pub fn hit_panel(panel: &Panel, px: i32, py: i32) -> Option<usize> {
     panel.buttons.iter().position(|b| b.rect.contains(px, py))
+}
+
+// ---------------------------------------------------------------------------
+// Contextual property bar: second-level options for the active drawing tool
+// ---------------------------------------------------------------------------
+
+/// Menu specification for one tool's property bar.
+pub struct PropSpec {
+    pub title: &'static str,
+    /// Groups of `(label, value)` chips, separated by thin dividers.
+    pub groups: Vec<Vec<(&'static str, u8)>>,
+}
+
+/// Secondary option groups for `tool` (`None` for Select / Eraser).
+pub fn prop_spec(tool: Tool) -> Option<PropSpec> {
+    let spec = |title, groups| Some(PropSpec { title, groups });
+    match tool {
+        Tool::Rect => spec(
+            "矩形",
+            vec![
+                vec![("描边", 0), ("半透明", 1), ("实心", 2)],
+                vec![("直角", 0), ("圆角", 1)],
+                vec![("实线", 0), ("虚线", 1)],
+            ],
+        ),
+        Tool::Ellipse => spec(
+            "椭圆",
+            vec![
+                vec![("描边", 0), ("半透明", 1), ("实心", 2)],
+                vec![("实线", 0), ("虚线", 1)],
+            ],
+        ),
+        Tool::Line => spec("直线", vec![vec![("实线", 0), ("虚线", 1)]]),
+        Tool::Arrow => spec(
+            "箭头",
+            vec![
+                vec![("常规", 0), ("大箭头", 1), ("双头", 2)],
+                vec![("实线", 0), ("虚线", 1)],
+            ],
+        ),
+        Tool::Pen => spec(
+            "画笔",
+            vec![
+                vec![("圆头", 0), ("方头", 1)],
+                vec![("实线", 0), ("虚线", 1)],
+            ],
+        ),
+        Tool::Highlight => spec("荧光笔", vec![vec![("淡", 0), ("中", 1), ("浓", 2)]]),
+        Tool::Mosaic => spec("马赛克", vec![vec![("细", 0), ("中", 1), ("粗", 2)]]),
+        Tool::Number => spec("序号尺寸", vec![vec![("小", 0), ("中", 1), ("大", 2)]]),
+        Tool::Text => spec(
+            "文字",
+            vec![
+                vec![("小号", 0), ("中号", 1), ("大号", 2)],
+                vec![("常规", 0), ("加粗", 1)],
+            ],
+        ),
+        _ => None,
+    }
+}
+
+/// Currently selected value for `group` of `tool`.
+pub fn prop_value(tool: Tool, style: &ShapeStyle, group: usize) -> u8 {
+    match tool {
+        Tool::Rect => [style.fill, style.round as u8, style.dashed as u8][group.min(2)],
+        Tool::Ellipse => [style.fill, style.dashed as u8][group.min(1)],
+        Tool::Line => style.dashed as u8,
+        Tool::Arrow => [style.arrow_head, style.dashed as u8][group.min(1)],
+        Tool::Pen => [style.cap, style.dashed as u8][group.min(1)],
+        Tool::Highlight => style.opacity,
+        Tool::Mosaic => style.strength,
+        Tool::Number => style.number_size,
+        Tool::Text => [style.text_size, style.bold as u8][group.min(1)],
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PropBtn {
+    pub rect: IRect,
+    pub group: u8,
+    pub value: u8,
+    pub label: &'static str,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PropBar {
+    pub bar: IRect,
+    pub caret_x: f32,
+    pub tip_down: bool,
+    pub tip_y: f32,
+    pub title: &'static str,
+    pub title_x: i32,
+    pub separators: Vec<f32>,
+    pub buttons: Vec<PropBtn>,
+}
+
+pub const PROP_H: i32 = 44;
+const PROP_CHIP_H: i32 = 30;
+const PROP_CHIP_GAP: i32 = 4;
+const PROP_CHIP_PAD: i32 = 9;
+const PROP_DIV_GAP: i32 = 9;
+
+/// Lay out the property bubble above the toolbar (below it when there is no
+/// room), with a small caret pointing at the active tool button.
+pub fn layout_prop_bar(
+    tb: &Toolbar,
+    tool: Tool,
+    style: &ShapeStyle,
+    screen_w: i32,
+    screen_h: i32,
+    anchor_x: i32,
+) -> Option<PropBar> {
+    let spec = prop_spec(tool)?;
+    let pad = 12_i32;
+    let title_w = text::rasterize_cached_weight(spec.title, 12.0, 600)
+        .map(|m| m.width)
+        .unwrap_or(24);
+    let mut total = pad * 2 + title_w;
+    for group in &spec.groups {
+        total += PROP_DIV_GAP * 2 + 1;
+        for (i, (label, _)) in group.iter().enumerate() {
+            if i > 0 {
+                total += PROP_CHIP_GAP;
+            }
+            let tw = text::rasterize_cached_weight(label, 12.0, 400)
+                .map(|m| m.width)
+                .unwrap_or(24);
+            total += tw + PROP_CHIP_PAD * 2;
+        }
+    }
+    let w = total.max(120);
+    let above_y = tb.pill.y - 6 - PROP_H;
+    let (y, tip_down, tip_y) = if above_y >= 6 {
+        (above_y, true, (above_y + PROP_H) as f32 + 5.0)
+    } else {
+        let below = (tb.pill.bottom() + 6).min((screen_h - 6 - PROP_H).max(6));
+        (below, false, below as f32 - 5.0)
+    };
+    let mut x = anchor_x - w / 2;
+    if screen_w >= w + 12 {
+        x = x.clamp(6, screen_w - 6 - w);
+    } else {
+        x = 6;
+    }
+    let bar = IRect::new(x, y, w, PROP_H);
+    let caret_x = (anchor_x - x).clamp(22, (w - 22).max(22)) as f32;
+
+    let cy = y + (PROP_H - PROP_CHIP_H) / 2;
+    let mut cx = x + pad + title_w;
+    let mut separators = Vec::new();
+    let mut buttons = Vec::new();
+    for (gi, group) in spec.groups.iter().enumerate() {
+        cx += PROP_DIV_GAP;
+        separators.push(cx as f32 + 0.5);
+        cx += 1 + PROP_DIV_GAP;
+        let current = prop_value(tool, style, gi);
+        for (ci, (label, value)) in group.iter().enumerate() {
+            if ci > 0 {
+                cx += PROP_CHIP_GAP;
+            }
+            let tw = text::rasterize_cached_weight(label, 12.0, 400)
+                .map(|m| m.width)
+                .unwrap_or(24);
+            let cw = tw + PROP_CHIP_PAD * 2;
+            buttons.push(PropBtn {
+                rect: IRect::new(cx, cy, cw, PROP_CHIP_H),
+                group: gi as u8,
+                value: *value,
+                label,
+                selected: *value == current,
+            });
+            cx += cw;
+        }
+    }
+    Some(PropBar {
+        bar,
+        caret_x,
+        tip_down,
+        tip_y,
+        title: spec.title,
+        title_x: x + pad,
+        separators,
+        buttons,
+    })
+}
+
+pub fn hit_prop_bar(pb: &PropBar, px: i32, py: i32) -> Option<usize> {
+    if !pb.bar.contains(px, py) {
+        return None;
+    }
+    pb.buttons.iter().position(|b| b.rect.contains(px, py))
+}
+
+/// Draw the flat property bubble with its caret, title, dividers and chips.
+pub fn draw_prop_bar(
+    pix: &mut Pixmap,
+    pb: &PropBar,
+    hover: &[f32],
+    pressed: Option<usize>,
+    appear: f32,
+    lift: f32,
+) {
+    let a = appear.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let dy = lift;
+    let (x, y, w, h) = (
+        pb.bar.x as f32,
+        pb.bar.y as f32 + dy,
+        pb.bar.w as f32,
+        pb.bar.h as f32,
+    );
+    let fill = theme::with_alpha(theme::SURFACE, a);
+    let border = theme::with_alpha(theme::EDGE_BORDER, a);
+    fill_round_rect(pix, x, y, w, h, 10.0, fill);
+    stroke_round_rect(pix, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.5, 1.0, border);
+
+    // Caret: filled tab over the border, then two hairline sides.
+    let cx = x + pb.caret_x;
+    let half = 6.0_f32;
+    let tip_y = pb.tip_y + dy;
+    if pb.tip_down {
+        let base = y + h - 0.5;
+        fill_poly(pix, &[(cx - half, base), (cx + half, base), (cx, tip_y)], fill);
+        stroke_poly(pix, &[(cx - half, base), (cx, tip_y)], false, 1.0, border);
+        stroke_poly(pix, &[(cx + half, base), (cx, tip_y)], false, 1.0, border);
+    } else {
+        let base = y + 0.5;
+        fill_poly(pix, &[(cx - half, base), (cx + half, base), (cx, tip_y)], fill);
+        stroke_poly(pix, &[(cx - half, base), (cx, tip_y)], false, 1.0, border);
+        stroke_poly(pix, &[(cx + half, base), (cx, tip_y)], false, 1.0, border);
+    }
+
+    // Title
+    draw_text_clipped(
+        pix,
+        pb.title,
+        12.0,
+        600,
+        pb.title_x,
+        (y + h / 2.0).round() as i32,
+        64,
+        theme::with_alpha(theme::TEXT_MUTED, a),
+    );
+    for sx in &pb.separators {
+        fill_round_rect(
+            pix,
+            *sx - 0.5,
+            y + (h - 18.0) / 2.0,
+            1.0,
+            18.0,
+            0.5,
+            theme::with_alpha(theme::DIVIDER, a),
+        );
+    }
+
+    for (i, btn) in pb.buttons.iter().enumerate() {
+        let r = &btn.rect;
+        let rx = r.x as f32;
+        let ry = r.y as f32 + dy;
+        let hot = hover.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let down = pressed == Some(i);
+        if btn.selected {
+            fill_round_rect(
+                pix,
+                rx,
+                ry,
+                r.w as f32,
+                r.h as f32,
+                8.0,
+                theme::with_alpha(theme::ACCENT_SOFT, a),
+            );
+            stroke_round_rect(
+                pix,
+                rx + 0.5,
+                ry + 0.5,
+                r.w as f32 - 1.0,
+                r.h as f32 - 1.0,
+                7.5,
+                1.0,
+                theme::with_alpha(theme::ACCENT_RING, a),
+            );
+        } else if hot > 0.01 || down {
+            let alpha = ((22.0 * hot + if down { 18.0 } else { 0.0 }) * a)
+                .round()
+                .min(56.0) as u8;
+            fill_round_rect(pix, rx, ry, r.w as f32, r.h as f32, 8.0, [255, 255, 255, alpha]);
+        }
+        let color = if btn.selected {
+            theme::ACCENT_BRIGHT
+        } else if hot > 0.45 {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let weight = if btn.selected { 600 } else { 400 };
+        if let Some(mask) = text::rasterize_cached_weight(btn.label, 12.0, weight) {
+            let tx = r.x + (r.w - mask.width) / 2;
+            let ty = (ry + (r.h as f32 - mask.height as f32) / 2.0).round() as i32;
+            blend_mask(pix, &mask, tx, ty, theme::with_alpha(color, a));
+        }
+    }
 }
 
 /// Per-frame animation inputs for the toolbar, produced by the overlay's
@@ -1533,10 +1946,17 @@ mod tests {
         let base = gradient_base(sw as u32, sh as u32);
         let sel = IRect::new(60, 50, 760, 420);
         let shapes = vec![
-            Shape::rect(90.0, 90.0, 250.0, 180.0, PALETTE[0], 3.0),
+            Shape::rect(90.0, 90.0, 250.0, 180.0, PALETTE[0], 3.0).styled(ShapeStyle {
+                fill: 1,
+                round: true,
+                ..ShapeStyle::default()
+            }),
             Shape::ellipse(270.0, 80.0, 420.0, 180.0, PALETTE[2], 3.0),
             Shape::line(450.0, 80.0, 560.0, 180.0, PALETTE[5], 4.0),
-            Shape::arrow(440.0, 200.0, 540.0, 110.0, PALETTE[3], 3.0),
+            Shape::arrow(440.0, 200.0, 540.0, 110.0, PALETTE[3], 3.0).styled(ShapeStyle {
+                arrow_head: 1,
+                ..ShapeStyle::default()
+            }),
             Shape::pen(
                 vec![(100.0, 220.0), (140.0, 205.0), (180.0, 245.0), (230.0, 215.0)],
                 PALETTE[1],
@@ -1580,11 +2000,19 @@ mod tests {
             appear: 1.0,
             lift: 0.0,
         };
-        draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, true, &fx);
-        let panel = layout_width_panel(&tb, sw, sh);
-        let phover = [0.0_f32, 0.0, 1.0, 0.0];
-        draw_width_panel(&mut frame, &panel, 7.0, &phover, 1.0, 0.0);
+        draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, false, &fx);
+        // Contextual property bar for the active Rect tool (replaces the width panel).
+        let rect_style = ShapeStyle {
+            fill: 1,
+            round: true,
+            ..ShapeStyle::default()
+        };
+        let anchor = tb.buttons[1].rect.x + tb.buttons[1].rect.w / 2;
+        let prop = layout_prop_bar(&tb, Tool::Rect, &rect_style, sw, sh, anchor).expect("prop bar");
+        let phover = vec![0.0_f32; prop.buttons.len()];
+        draw_prop_bar(&mut frame, &prop, &phover, None, 1.0, 0.0);
         frame.save_png(dir.join("render_overlay_demo.png")).expect("save overlay demo");
+        let panel = layout_width_panel(&tb, sw, sh);
 
         // Toolbar buttons cover every tool, colour, width, undo/redo, pin, finish, cancel.
         let kinds: Vec<BtnAction> = tb.buttons.iter().map(|b| b.action).collect();
@@ -1627,6 +2055,101 @@ mod tests {
             assert!(p.rect.x >= 6 && p.rect.x + p.rect.w <= sw - 6, "panel x for {:?}", s);
             assert!(p.rect.y >= 6 && p.rect.y + p.rect.h <= sh - 6, "panel y for {:?}", s);
         }
+    }
+
+    #[test]
+    fn property_bar_layouts_and_hits() {
+        let (sw, sh) = (1024, 600);
+        let sel = IRect::new(60, 50, 760, 420);
+        let tb = layout_toolbar(&sel, sw, sh);
+        let style = ShapeStyle::default();
+        for t in [
+            Tool::Rect,
+            Tool::Ellipse,
+            Tool::Line,
+            Tool::Arrow,
+            Tool::Pen,
+            Tool::Highlight,
+            Tool::Mosaic,
+            Tool::Number,
+            Tool::Text,
+        ] {
+            let anchor = tb.pill.x + 40;
+            let pb = layout_prop_bar(&tb, t, &style, sw, sh, anchor).expect("prop bar");
+            assert!(pb.bar.x >= 6 && pb.bar.x + pb.bar.w <= sw - 6, "{t:?} x off screen");
+            assert!(pb.bar.y >= 6 && pb.bar.y + pb.bar.h <= sh - 6, "{t:?} y off screen");
+            assert!(pb.tip_down, "{t:?} should prefer above");
+            assert!(pb.tip_y > pb.bar.bottom() as f32);
+            assert!(pb.buttons.iter().any(|b| b.selected), "{t:?} has a selected chip");
+            for (i, b) in pb.buttons.iter().enumerate() {
+                assert_eq!(hit_prop_bar(&pb, b.rect.x + 2, b.rect.y + 2), Some(i));
+            }
+            assert_eq!(hit_prop_bar(&pb, pb.bar.x - 1, pb.bar.y), None);
+        }
+        assert!(prop_spec(Tool::Select).is_none());
+        assert!(prop_spec(Tool::Eraser).is_none());
+        // Flip below the toolbar when there is no room above it (tall selection
+        // near the top puts the toolbar itself above the selection).
+        let tb_top = layout_toolbar(&IRect::new(300, 100, 300, 480), sw, sh);
+        let pb = layout_prop_bar(&tb_top, Tool::Rect, &style, sw, sh, tb_top.pill.x + 40).unwrap();
+        assert!(!pb.tip_down);
+        assert!(pb.bar.y >= tb_top.pill.bottom() + 6);
+    }
+
+    #[test]
+    fn style_variants_render() {
+        let base = gradient_base(320, 200);
+        let mut frame = base.clone();
+        let shapes = vec![
+            Shape::rect(10.0, 10.0, 70.0, 60.0, PALETTE[0], 3.0).styled(ShapeStyle {
+                fill: 2,
+                round: true,
+                ..ShapeStyle::default()
+            }),
+            Shape::rect(80.0, 10.0, 140.0, 60.0, PALETTE[3], 3.0).styled(ShapeStyle {
+                fill: 1,
+                ..ShapeStyle::default()
+            }),
+            Shape::line(150.0, 10.0, 210.0, 60.0, PALETTE[5], 3.0).styled(ShapeStyle {
+                dashed: true,
+                ..ShapeStyle::default()
+            }),
+            Shape::arrow(10.0, 80.0, 90.0, 80.0, PALETTE[2], 3.0).styled(ShapeStyle {
+                arrow_head: 2,
+                ..ShapeStyle::default()
+            }),
+            Shape::text(100.0, 90.0, "Bold".into(), 22.0, PALETTE[4]).styled(ShapeStyle {
+                bold: true,
+                ..ShapeStyle::default()
+            }),
+            Shape::mosaic(vec![(200.0, 150.0)]).styled(ShapeStyle {
+                strength: 0,
+                ..ShapeStyle::default()
+            }),
+            Shape::number(240.0, 150.0, 9, PALETTE[1]).styled(ShapeStyle {
+                number_size: 2,
+                ..ShapeStyle::default()
+            }),
+        ];
+        draw_shapes(&mut frame, &shapes, None, 0.0, 0.0, &base);
+        let changed = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            let mut n = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if frame.pixel(x as u32, y as u32) != base.pixel(x as u32, y as u32) {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert!(changed(20, 20, 60, 50) > 300, "solid fill interior");
+        assert!(changed(90, 20, 130, 50) > 200, "soft fill interior");
+        assert!(changed(150, 5, 215, 65) > 20, "dashed line");
+        assert!(changed(8, 70, 32, 92) > 15, "double arrow start head");
+        assert!(changed(100, 88, 150, 122) > 20, "bold text");
+        assert!(changed(180, 130, 220, 170) > 30, "fine mosaic");
+        assert!(changed(220, 120, 265, 180) > 400, "large number badge");
     }
 
     #[test]

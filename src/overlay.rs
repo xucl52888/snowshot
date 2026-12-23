@@ -18,9 +18,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::config::Config;
 use crate::geom::{hit_handle, move_rect_clamped, resize_rect, Handle, IRect};
 use crate::model::{
-    next_number, Shape, ShapeKind, ShapeStore, Tool, DEFAULT_STROKE_WIDTH, PALETTE, STROKE_WIDTHS,
+    next_number, Shape, ShapeKind, ShapeStore, ShapeStyle, Tool, DEFAULT_STROKE_WIDTH, PALETTE,
+    STROKE_WIDTHS,
 };
-use crate::render::{self, BtnAction, Panel, Toolbar, ToolbarFx};
+use crate::render::{self, BtnAction, Panel, PropBar, Toolbar, ToolbarFx};
 use crate::text;
 use crate::theme;
 
@@ -145,6 +146,16 @@ struct Session {
     panel: Option<Panel>,
     hover_panel: Option<usize>,
     hover_panel_amt: Vec<f32>,
+    /// Remembered property style per drawing tool (indexed like `Tool::ALL`).
+    styles: [ShapeStyle; Tool::ALL.len()],
+    /// Contextual property bar visibility / motion state.
+    prop_open: bool,
+    prop_appear: f32,
+    prop_hover: Option<usize>,
+    prop_hover_amt: Vec<f32>,
+    prop_press: Option<usize>,
+    prop_inside: bool,
+    prop_bar: Option<PropBar>,
     toolbar: Option<Toolbar>,
     edit: Option<TextEdit>,
     last_down: Option<(i32, i32, Instant)>,
@@ -211,6 +222,9 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         return Err("无法创建覆盖窗口".into());
     }
 
+    let mut styles = [ShapeStyle::default(); Tool::ALL.len()];
+    styles[Tool::Text.index()].text_size =
+        ShapeStyle::text_size_index_for(config_or_default().text_size_px);
     let session = Session {
         hwnd,
         sw,
@@ -241,6 +255,14 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         panel: None,
         hover_panel: None,
         hover_panel_amt: Vec::new(),
+        styles,
+        prop_open: false,
+        prop_appear: 0.0,
+        prop_hover: None,
+        prop_hover_amt: Vec::new(),
+        prop_press: None,
+        prop_inside: false,
+        prop_bar: None,
         toolbar: None,
         edit: None,
         last_down: None,
@@ -282,6 +304,24 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
+
+impl Session {
+    fn current_style(&self) -> ShapeStyle {
+        let i = self.tool.index().min(self.styles.len() - 1);
+        self.styles[i]
+    }
+
+    /// Hide the property bubble immediately and reset its motion state.
+    fn close_prop(&mut self) {
+        self.prop_open = false;
+        self.prop_appear = 0.0;
+        self.prop_hover = None;
+        self.prop_press = None;
+        self.prop_inside = false;
+        self.prop_hover_amt.clear();
+        self.prop_bar = None;
+    }
+}
 
 fn effective_shapes(s: &Session) -> &[Shape] {
     match s.live_shapes.as_deref() {
@@ -362,17 +402,46 @@ fn redraw(s: &mut Session) {
                     (1.0 - pe) * 6.0,
                 );
                 s.panel = Some(panel);
+                s.prop_bar = None;
             } else {
                 s.panel = None;
+                let prop_visible = s.prop_open && render::prop_spec(s.tool).is_some();
+                if prop_visible {
+                    let anchor_x = tb
+                        .buttons
+                        .iter()
+                        .find(|b| b.action == BtnAction::Tool(s.tool))
+                        .map(|b| b.rect.x + b.rect.w / 2)
+                        .unwrap_or(tb.pill.x + tb.pill.w / 2);
+                    let style = s.current_style();
+                    if let Some(pb) = render::layout_prop_bar(&tb, s.tool, &style, s.sw, s.sh, anchor_x) {
+                        let pe = theme::ease_out_cubic(s.prop_appear);
+                        render::draw_prop_bar(
+                            &mut s.frame,
+                            &pb,
+                            &s.prop_hover_amt,
+                            s.prop_press,
+                            pe,
+                            (1.0 - pe) * 4.0,
+                        );
+                        s.prop_bar = Some(pb);
+                    } else {
+                        s.prop_bar = None;
+                    }
+                } else {
+                    s.prop_bar = None;
+                }
             }
             s.toolbar = Some(tb);
         } else {
             s.toolbar = None;
             s.panel = None;
+            s.prop_bar = None;
         }
     } else {
         s.toolbar = None;
         s.panel = None;
+        s.prop_bar = None;
     }
 
     if s.stage == Stage::Select && s.drag.is_none() {
@@ -543,9 +612,16 @@ fn tick_motion(s: &mut Session) -> bool {
             s.panel_appear = (s.panel_appear + dt / PANEL_IN_MS).min(1.0);
             changed = true;
         }
+        if s.prop_open && !s.size_open && s.prop_appear < 1.0 {
+            s.prop_appear = (s.prop_appear + dt / PANEL_IN_MS).min(1.0);
+            changed = true;
+        }
     }
     if !s.size_open && s.panel_appear != 0.0 {
         s.panel_appear = 0.0;
+    }
+    if !s.prop_open {
+        s.prop_appear = 0.0;
     }
 
     // Ease hover intensity per toolbar button.
@@ -576,6 +652,27 @@ fn tick_motion(s: &mut Session) -> bool {
         if (cur - target).abs() > 0.002 {
             let next = theme::approach(cur, target, dt, 40.0);
             s.hover_panel_amt[i] = if (next - target).abs() < 0.004 { target } else { next };
+            changed = true;
+        }
+    }
+
+    // Ease hover intensity per property-bar chip.
+    let pn = s
+        .prop_bar
+        .as_ref()
+        .filter(|_| s.prop_open && !s.size_open)
+        .map(|p| p.buttons.len())
+        .unwrap_or(0);
+    if s.prop_hover_amt.len() != pn {
+        s.prop_hover_amt.resize(pn, 0.0);
+        changed = true;
+    }
+    for i in 0..pn {
+        let target = if s.prop_hover == Some(i) { 1.0 } else { 0.0 };
+        let cur = s.prop_hover_amt[i];
+        if (cur - target).abs() > 0.002 {
+            let next = theme::approach(cur, target, dt, 40.0);
+            s.prop_hover_amt[i] = if (next - target).abs() < 0.004 { target } else { next };
             changed = true;
         }
     }
@@ -748,8 +845,7 @@ fn start_text_edit(s: &mut Session, x: i32, y: i32) {
     if s.edit.is_some() {
         return;
     }
-    let cfg = config_or_default();
-    let px = cfg.text_size_px.round().max(10.0) as i32;
+    let px = s.styles[Tool::Text.index()].text_px().round().max(10.0) as i32;
     let edit_w = (px * 12).clamp(220, (s.sw - 20).max(120));
     let edit_h = px + 14;
     let ex = x.clamp(0, (s.sw - edit_w).max(0));
@@ -829,15 +925,12 @@ fn commit_edit(s: &mut Session) {
         }
         SetFocus(s.hwnd);
         if !text_str.is_empty() {
-            let cfg = config_or_default();
             let color = PALETTE[s.color_idx.min(PALETTE.len() - 1)];
-            s.store.push(Shape::text(
-                edit.x as f32,
-                edit.y as f32,
-                text_str,
-                cfg.text_size_px,
-                color,
-            ));
+            let style = s.styles[Tool::Text.index()];
+            s.store.push(
+                Shape::text(edit.x as f32, edit.y as f32, text_str, style.text_px(), color)
+                    .styled(style),
+            );
         }
     }
     redraw(s);
@@ -906,7 +999,22 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
         }
     }
 
-    // 2) Toolbar buttons.
+    // 2) Contextual property bar floats above the toolbar as well; clicks on
+    //    its chrome are swallowed, clicks on a chip change the tool style.
+    if s.stage == Stage::Adjust && !s.size_open && s.prop_open {
+        let hit = s.prop_bar.as_ref().filter(|pb| pb.bar.contains(x, y)).map(|pb| {
+            (render::hit_prop_bar(pb, x, y), pb.bar)
+        });
+        if let Some((chip, _)) = hit {
+            if let Some(idx) = chip {
+                s.prop_press = Some(idx);
+                click_prop(s, idx);
+            }
+            return;
+        }
+    }
+
+    // 3) Toolbar buttons.
     if s.stage == Stage::Adjust {
         if let Some(idx) = s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, x, y)) {
             s.press_btn = Some(idx);
@@ -944,6 +1052,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
             s.panel = None;
             s.press_btn = None;
             s.hover_amt.clear();
+            s.close_prop();
             unsafe {
                 SetCapture(s.hwnd);
             }
@@ -991,6 +1100,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                     s.pill = None;
                     s.press_btn = None;
                     s.hover_amt.clear();
+                    s.close_prop();
                     s.drag = Some(Drag::NewSel { start: (px, py) });
                     unsafe {
                         SetCapture(s.hwnd);
@@ -1002,7 +1112,8 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                     Tool::Number => {
                         let color = PALETTE[s.color_idx.min(PALETTE.len() - 1)];
                         let n = next_number(s.store.shapes());
-                        s.store.push(Shape::number(x as f32, y as f32, n, color));
+                        let style = s.current_style();
+                        s.store.push(Shape::number(x as f32, y as f32, n, color).styled(style));
                         redraw(s);
                     }
                     Tool::Eraser => {
@@ -1014,7 +1125,9 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                     }
                     _ => {
                         let color = PALETTE[s.color_idx.min(PALETTE.len() - 1)];
-                        s.current = make_shape(s.tool, x, y, color, s.stroke);
+                        let style = s.current_style();
+                        s.current = make_shape(s.tool, x, y, color, s.stroke)
+                            .map(|shape| shape.styled(style));
                         s.drag = Some(Drag::Shape);
                         unsafe {
                             SetCapture(s.hwnd);
@@ -1034,11 +1147,27 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
         } else {
             None
         };
-        let btn_idx = s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, x, y));
-        let next_btn = if panel_idx.is_some() { None } else { btn_idx };
-        if panel_idx != s.hover_panel || next_btn != s.hover_btn {
+        let prop_inside = !s.size_open
+            && s.prop_bar.as_ref().map(|pb| pb.bar.contains(x, y)).unwrap_or(false);
+        let prop_idx = if prop_inside {
+            s.prop_bar.as_ref().and_then(|pb| render::hit_prop_bar(pb, x, y))
+        } else {
+            None
+        };
+        let btn_idx = if panel_idx.is_some() || prop_inside {
+            None
+        } else {
+            s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, x, y))
+        };
+        if panel_idx != s.hover_panel
+            || prop_idx != s.prop_hover
+            || prop_inside != s.prop_inside
+            || btn_idx != s.hover_btn
+        {
             s.hover_panel = panel_idx;
-            s.hover_btn = next_btn;
+            s.prop_hover = prop_idx;
+            s.prop_inside = prop_inside;
+            s.hover_btn = btn_idx;
             redraw(s);
         }
         return;
@@ -1127,8 +1256,9 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
 }
 
 fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
-    if s.press_btn.is_some() {
+    if s.press_btn.is_some() || s.prop_press.is_some() {
         s.press_btn = None;
+        s.prop_press = None;
         redraw(s);
     }
     let Some(drag) = s.drag.take() else {
@@ -1166,6 +1296,7 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
                 s.panel_appear = 0.0;
                 s.hover_amt.clear();
                 s.hover_panel_amt.clear();
+                s.close_prop();
                 s.anim_last = Instant::now();
             } else {
                 s.sel = None;
@@ -1203,6 +1334,7 @@ fn click_button(s: &mut Session, idx: usize) {
     match btn.action {
         BtnAction::Tool(t) => {
             let old_tool = s.tool;
+            let same = old_tool == t;
             s.tool = t;
             if s.size_open {
                 s.size_open = false;
@@ -1211,6 +1343,21 @@ fn click_button(s: &mut Session, idx: usize) {
                 s.hover_panel_amt.clear();
             }
             s.hover_btn = Some(idx);
+            if same {
+                // Clicking the active tool again folds / unfolds its property bar.
+                if render::prop_spec(t).is_some() {
+                    let opening = !s.prop_open;
+                    s.close_prop();
+                    s.prop_open = opening;
+                } else {
+                    s.close_prop();
+                }
+                redraw(s);
+                return;
+            }
+            // Selecting another tool opens its property bar (if it has options).
+            s.close_prop();
+            s.prop_open = render::prop_spec(t).is_some();
             // Slide the accent pill from the previous tool to the new one.
             if old_tool != t {
                 let rect_of = |tool: Tool| {
@@ -1245,6 +1392,10 @@ fn click_button(s: &mut Session, idx: usize) {
             s.hover_btn = Some(idx);
             s.panel_appear = 0.0;
             s.hover_panel_amt.clear();
+            if s.size_open {
+                // Only one secondary bubble at a time.
+                s.close_prop();
+            }
             redraw(s);
         }
         BtnAction::Width(_) => {
@@ -1297,6 +1448,45 @@ fn click_button(s: &mut Session, idx: usize) {
     }
 }
 
+/// Apply one property-bar chip to the active tool's remembered style.
+fn click_prop(s: &mut Session, idx: usize) {
+    let Some(btn) = s.prop_bar.as_ref().and_then(|pb| pb.buttons.get(idx)).cloned() else {
+        return;
+    };
+    let (group, value) = (btn.group, btn.value);
+    let ti = s.tool.index().min(s.styles.len() - 1);
+    let style = &mut s.styles[ti];
+    match s.tool {
+        Tool::Rect => match group {
+            0 => style.fill = value,
+            1 => style.round = value == 1,
+            _ => style.dashed = value == 1,
+        },
+        Tool::Ellipse => match group {
+            0 => style.fill = value,
+            _ => style.dashed = value == 1,
+        },
+        Tool::Line => style.dashed = value == 1,
+        Tool::Arrow => match group {
+            0 => style.arrow_head = value,
+            _ => style.dashed = value == 1,
+        },
+        Tool::Pen => match group {
+            0 => style.cap = value,
+            _ => style.dashed = value == 1,
+        },
+        Tool::Highlight => style.opacity = value,
+        Tool::Mosaic => style.strength = value,
+        Tool::Number => style.number_size = value,
+        Tool::Text => match group {
+            0 => style.text_size = value,
+            _ => style.bold = value == 1,
+        },
+        _ => {}
+    }
+    redraw(s);
+}
+
 fn click_panel(s: &mut Session, idx: usize) {
     let Some(btn) = s.panel.as_ref().and_then(|p| p.buttons.get(idx)).copied() else {
         return;
@@ -1327,6 +1517,9 @@ fn on_key_down(s: &mut Session, vk: u32) {
             s.hover_panel = None;
             s.panel_appear = 0.0;
             s.hover_panel_amt.clear();
+            redraw(s);
+        } else if s.prop_open {
+            s.close_prop();
             redraw(s);
         } else {
             s.want_close = true;
@@ -1418,6 +1611,9 @@ unsafe extern "system" fn overlay_wndproc(
                         s.panel_appear = 0.0;
                         s.hover_panel_amt.clear();
                         redraw(s);
+                    } else if s.prop_open {
+                        s.close_prop();
+                        redraw(s);
                     } else {
                         s.want_close = true;
                     }
@@ -1455,7 +1651,8 @@ unsafe extern "system" fn overlay_wndproc(
             WM_SETCURSOR => {
                 let hit = (lparam & 0xFFFF) as u32;
                 if hit == HTCLIENT {
-                    let over_control = s.hover_btn.is_some() || s.hover_panel.is_some();
+                    let over_control =
+                        s.hover_btn.is_some() || s.hover_panel.is_some() || s.prop_inside;
                     let cursor = if over_control {
                         IDC_HAND
                     } else if s.stage == Stage::Select
