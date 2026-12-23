@@ -428,16 +428,16 @@ fn draw_hint(s: &mut Session) {
     let y = 20.0 - 6.0 * (1.0 - e);
     let a = e;
 
-    render::fill_round_rect(&mut s.frame, x, y + 1.0, w, row_h, 12.0, [0, 0, 0, (74.0 * a) as u8]);
-    render::fill_round_rect_gradient(
+    // Flat info bar (SnowAir style): translucent dark fill, hairline border,
+    // no drop shadow.
+    render::fill_round_rect(
         &mut s.frame,
         x,
         y,
         w,
         row_h,
-        12.0,
-        theme::with_alpha(theme::SURFACE_TOP, 0.96 * a),
-        theme::with_alpha(theme::SURFACE_BOTTOM, 0.96 * a),
+        10.0,
+        theme::with_alpha(theme::SURFACE, 0.90 * a),
     );
     render::stroke_round_rect(
         &mut s.frame,
@@ -445,7 +445,7 @@ fn draw_hint(s: &mut Session) {
         y + 0.5,
         w - 1.0,
         row_h - 1.0,
-        11.5,
+        9.5,
         1.0,
         theme::with_alpha(theme::EDGE_BORDER, a),
     );

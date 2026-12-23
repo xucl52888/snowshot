@@ -5,21 +5,19 @@
 pub type Rgba = [u8; 4];
 
 // ---------------------------------------------------------------------------
-// Surfaces (dark, slightly cool, two-stop vertical gradient)
+// Surfaces — flat dark chrome in the spirit of SnowAir (no drop shadows)
 // ---------------------------------------------------------------------------
 
-/// Top stop of elevated glass surfaces (toolbar, popup panels).
-pub const SURFACE_TOP: Rgba = [43, 45, 54, 252];
-/// Bottom stop of elevated glass surfaces.
-pub const SURFACE_BOTTOM: Rgba = [25, 26, 32, 252];
+/// Flat panel / bar surface, SnowAir dark preset (#1E1E1F, slightly cooler).
+pub const SURFACE: Rgba = [30, 30, 32, 255];
 /// Sunken well (text field, OCR body, chips).
 pub const SURFACE_WELL: Rgba = [17, 18, 23, 255];
 
-// Edge lighting: a soft outer contact shadow, a crisp 1px border and a faint
-// inner top highlight give dark glass its depth on arbitrary wallpapers.
-pub const EDGE_BORDER: Rgba = [255, 255, 255, 38];
-pub const EDGE_HIGHLIGHT: Rgba = [255, 255, 255, 26];
-pub const DIVIDER: Rgba = [255, 255, 255, 24];
+// Flat chrome has no drop shadow: one crisp 1px border (#E0E0E5 at 0x26,
+// same recipe as SnowAir) and thin 1px separators are enough to lift the bar
+// off any wallpaper without muddying the screenshot underneath.
+pub const EDGE_BORDER: Rgba = [224, 224, 229, 38];
+pub const DIVIDER: Rgba = [224, 224, 229, 34];
 
 // ---------------------------------------------------------------------------
 // Text
@@ -53,8 +51,8 @@ pub const WARNING: Rgba = [255, 200, 44, 255];
 // Metrics (px at 100% scaling)
 // ---------------------------------------------------------------------------
 
-pub const RADIUS_PILL: f32 = 16.0;
-pub const RADIUS_PANEL: f32 = 14.0;
+pub const RADIUS_PILL: f32 = 10.0;
+pub const RADIUS_PANEL: f32 = 10.0;
 
 // ---------------------------------------------------------------------------
 // Colour helpers

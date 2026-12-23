@@ -1222,29 +1222,8 @@ fn cursor_pos(lparam: LPARAM) -> (i32, i32) {
 
 fn redraw_bar(s: &mut ScrollSession) {
     let (bw, bh) = (BAR_W as f32, BAR_H as f32);
-    // Opaque base so the (non-transparent) window corners never go black.
-    render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, [22, 23, 29, 255]);
-    // Frosted dark bar: lighter top edge, deeper bottom, hairline border.
-    render::fill_round_rect_gradient(
-        &mut s.frame,
-        0.0,
-        0.0,
-        bw,
-        bh,
-        10.0,
-        [38, 40, 50, 255],
-        [22, 23, 29, 255],
-    );
-    render::stroke_round_rect(
-        &mut s.frame,
-        1.0,
-        1.0,
-        bw - 2.0,
-        bh - 2.0,
-        9.0,
-        1.0,
-        [255, 255, 255, 20],
-    );
+    // Flat SnowAir-style bar: solid dark fill + hairline border, no shadow.
+    render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, theme::SURFACE);
     render::stroke_round_rect(
         &mut s.frame,
         0.5,
@@ -1253,7 +1232,7 @@ fn redraw_bar(s: &mut ScrollSession) {
         bh - 1.0,
         9.5,
         1.0,
-        [255, 255, 255, 44],
+        theme::EDGE_BORDER,
     );
 
     // Status dot with a soft glow while auto-scroll is running.

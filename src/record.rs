@@ -625,19 +625,8 @@ fn active_ms(s: &RecordSession) -> u64 {
 
 fn redraw_bar(s: &mut RecordSession) {
     let (bw, bh) = (BAR_W as f32, BAR_H as f32);
-    // Opaque base so the (non-transparent) window corners never go black.
-    render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, [22, 23, 29, 255]);
-    // Frosted dark bar: lighter top edge, deeper bottom, hairline border.
-    render::fill_round_rect_gradient(
-        &mut s.frame,
-        0.0,
-        0.0,
-        bw,
-        bh,
-        10.0,
-        [38, 40, 50, 255],
-        [22, 23, 29, 255],
-    );
+    // Flat SnowAir-style bar: solid dark fill + hairline border, no shadow.
+    render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, theme::SURFACE);
     // Recording underline: red while capturing, amber while paused.
     let underline = if s.stopping {
         [255, 255, 255, 0]
@@ -651,23 +640,13 @@ fn redraw_bar(s: &mut RecordSession) {
     }
     render::stroke_round_rect(
         &mut s.frame,
-        1.0,
-        1.0,
-        bw - 2.0,
-        bh - 2.0,
-        9.0,
-        1.0,
-        [255, 255, 255, 20],
-    );
-    render::stroke_round_rect(
-        &mut s.frame,
         0.5,
         0.5,
         bw - 1.0,
         bh - 1.0,
         9.5,
         1.0,
-        [255, 255, 255, 44],
+        theme::EDGE_BORDER,
     );
 
     let elapsed = active_ms(s);

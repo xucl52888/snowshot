@@ -74,7 +74,8 @@ pub fn stroke_round_rect(
     }
 }
 
-/// Vertical two-stop gradient inside a rounded rectangle (glass surfaces).
+/// Vertical two-stop gradient inside a rounded rectangle (used by the OCR
+/// window header and its primary button).
 pub fn fill_round_rect_gradient(
     pix: &mut Pixmap,
     x: f32,
@@ -111,38 +112,14 @@ pub fn fill_round_rect_gradient(
     pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 }
 
-/// Elevated dark-glass panel: layered contact shadow, vertical gradient body,
-/// inner top highlight and a crisp outer hairline. `t` fades the whole panel.
-pub fn draw_glass_panel(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32) {
+/// Flat snowair-style panel: solid dark fill + crisp inner 1px border.
+/// Deliberately no drop shadow: the bar stays clean over any screenshot.
+pub fn draw_panel(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32) {
     let a = t.clamp(0.0, 1.0);
     if a <= 0.0 || w <= 0.0 || h <= 0.0 {
         return;
     }
-    // Three stacked shadows fake a soft blur: wide/faint -> tight/dark.
-    fill_round_rect(pix, x - 3.0, y + 8.0, w + 6.0, h + 4.0, r + 3.0, [0, 0, 0, (24.0 * a).round() as u8]);
-    fill_round_rect(pix, x - 1.5, y + 4.0, w + 3.0, h + 3.0, r + 1.5, [0, 0, 0, (44.0 * a).round() as u8]);
-    fill_round_rect(pix, x, y + 2.0, w, h, r, [0, 0, 0, (68.0 * a).round() as u8]);
-    fill_round_rect_gradient(
-        pix,
-        x,
-        y,
-        w,
-        h,
-        r,
-        theme::with_alpha(theme::SURFACE_TOP, a),
-        theme::with_alpha(theme::SURFACE_BOTTOM, a),
-    );
-    // Inner top highlight, then the crisp outer hairline.
-    stroke_round_rect(
-        pix,
-        x + 1.0,
-        y + 1.0,
-        w - 2.0,
-        h - 2.0,
-        (r - 1.0).max(0.0),
-        1.0,
-        theme::with_alpha(theme::EDGE_HIGHLIGHT, a),
-    );
+    fill_round_rect(pix, x, y, w, h, r, theme::with_alpha(theme::SURFACE, a));
     stroke_round_rect(
         pix,
         x + 0.5,
@@ -948,7 +925,7 @@ pub fn draw_width_panel(
         return;
     }
     let p = &panel.rect;
-    draw_glass_panel(
+    draw_panel(
         pix,
         p.x as f32,
         p.y as f32 + lift,
@@ -1033,7 +1010,7 @@ pub fn draw_toolbar(
     }
     let dy = fx.lift;
     let p = &tb.pill;
-    draw_glass_panel(
+    draw_panel(
         pix,
         p.x as f32,
         p.y as f32 + dy,
@@ -1063,7 +1040,7 @@ pub fn draw_toolbar(
             p.y as f32 + 7.0 + dy,
             w - 2.0,
             TB_BTN as f32 - 2.0,
-            10.0,
+            8.0,
             theme::with_alpha(theme::ACCENT_SOFT, a),
         );
         stroke_round_rect(
@@ -1072,7 +1049,7 @@ pub fn draw_toolbar(
             p.y as f32 + 7.5 + dy,
             w - 3.0,
             TB_BTN as f32 - 3.0,
-            9.5,
+            7.5,
             1.0,
             theme::with_alpha(theme::ACCENT_RING, a),
         );
@@ -1108,7 +1085,7 @@ pub fn draw_toolbar(
                 r.y as f32 + 2.0 + dy,
                 r.w as f32 - 4.0,
                 r.h as f32 - 4.0,
-                9.0,
+                8.0,
                 [255, 255, 255, alpha],
             );
         }
@@ -1119,7 +1096,7 @@ pub fn draw_toolbar(
                 r.y as f32 + 2.0 + dy,
                 r.w as f32 - 4.0,
                 r.h as f32 - 4.0,
-                9.0,
+                8.0,
                 theme::with_alpha(theme::ACCENT_SOFT, a),
             );
             stroke_round_rect(
@@ -1128,7 +1105,7 @@ pub fn draw_toolbar(
                 r.y as f32 + 2.5 + dy,
                 r.w as f32 - 5.0,
                 r.h as f32 - 5.0,
-                8.5,
+                7.5,
                 1.0,
                 theme::with_alpha(theme::ACCENT_RING, a),
             );
