@@ -109,6 +109,11 @@ fn ctrl_class_name() -> &'static [u16] {
     NAME.get_or_init(|| wide(CTRL_CLASS)).as_slice()
 }
 
+/// Hidden controller window: a valid modal-dialog owner for tray/GUI flows.
+pub fn controller_hwnd() -> HWND {
+    CTRL_HWND.with(|c| c.get())
+}
+
 /// Process-wide run options (tray defaults when unset).
 pub fn run_opts() -> cli::RunOptions {
     RUN.get().cloned().unwrap_or_default()

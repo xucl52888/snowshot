@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{zeroed, ManuallyDrop};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -26,6 +26,10 @@ use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_UI
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, EndPaint, HBRUSH, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -927,25 +931,137 @@ fn end_session(res: WorkerResult) {
         return;
     }
     let secs = res.duration_ms as f64 / 1000.0;
+    // Tray / GUI recordings: ask the user where to keep the finished file.
+    let prompt_save = !run.cli && run.output.is_none();
+    let final_path = if prompt_save {
+        let cfg = crate::CONFIG.get().cloned().unwrap_or_default();
+        let dir = cfg.resolve_save_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let name = res
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("Record_{}.mp4", capture::timestamp_name()));
+        let picked = ask_save_path(crate::controller_hwnd(), &dir, &name);
+        let cancelled = picked.is_none();
+        let dest = picked.unwrap_or_else(|| unique_destination(&dir, &name));
+        crate::log(&format!(
+            "record: saving to {} ({})",
+            dest.display(),
+            if cancelled { "dialog cancelled, default folder" } else { "chosen by user" }
+        ));
+        match move_recording(&res.path, &dest) {
+            Ok(()) => dest,
+            Err(e) => {
+                crate::log(&format!("record: move failed: {e}"));
+                if !run.cli {
+                    crate::show_error(&format!(
+                        "保存录屏失败：{e}\n文件仍保留在：{}",
+                        res.path.display()
+                    ));
+                }
+                res.path.clone()
+            }
+        }
+    } else {
+        res.path.clone()
+    };
     crate::log(&format!(
         "record done {} frames {} ms {:.1} KB path={}",
         res.frames,
         res.duration_ms,
         res.bytes as f64 / 1024.0,
-        res.path.display()
+        final_path.display()
     ));
     if !run.cli {
         crate::tray_notify(
             "RustShot 录屏完成",
             &format!(
                 "{}（{:.1} 秒，{:.1} MB）",
-                res.path.display(),
+                final_path.display(),
                 secs,
                 res.bytes as f64 / 1048576.0
             ),
         );
     }
     crate::cli_finished(crate::cli::EXIT_OK);
+}
+
+/// Modal "save recording as" dialog with the configured screenshot folder as
+/// the starting directory. Returns `None` when the user cancels.
+fn ask_save_path(owner: HWND, default_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    // Hand the dialog a full initial path: with only a bare file name the
+    // Vista-style dialog may ignore lpstrInitialDir and fall back to Desktop.
+    let full_s = default_dir
+        .join(file_name)
+        .to_string_lossy()
+        .replace('/', "\\");
+    let mut file: Vec<u16> = full_s.encode_utf16().collect();
+    file.resize(1024, 0);
+    let filter: Vec<u16> = "MP4 视频\0*.mp4\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("保存录屏");
+    let dir_s = default_dir.to_string_lossy().replace('/', "\\");
+    let dir_w = wide(&dir_s);
+    let ext = wide("mp4");
+    let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = file.len() as u32;
+    ofn.lpstrInitialDir = dir_w.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrDefExt = ext.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let end = file.iter().position(|&u| u == 0).unwrap_or(0);
+    let mut path = PathBuf::from(String::from_utf16_lossy(&file[..end]));
+    if path.extension().is_none() {
+        path.set_extension("mp4");
+    }
+    Some(path)
+}
+
+/// Move the finished recording to `dst`, creating parents and falling back to
+/// copy + delete when `rename` fails (cross-volume or existing target).
+fn move_recording(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src == dst {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst)?;
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+/// First non-existing path for `name` inside `dir` (`name`, `stem_2`, …).
+fn unique_destination(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let base = Path::new(name);
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("Record");
+    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    for n in 2..=9999 {
+        let cand = dir.join(format!("{stem}_{n}.{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
 }
 
 unsafe extern "system" fn bar_wndproc(
@@ -1033,11 +1149,18 @@ pub fn start(region: IRect) {
     let run = crate::run_opts();
     let cfg = crate::CONFIG.get().cloned().unwrap_or_default();
     let fps = run.fps.unwrap_or(DEFAULT_FPS).clamp(MIN_FPS, MAX_FPS);
+    let auto_name = format!(
+        "{}.mp4",
+        capture::timestamp_name().replacen("Shot_", "Record_", 1)
+    );
+    // Tray / GUI recordings are written to a temporary working file first and
+    // moved to the location the user picks in the save dialog after stopping.
+    // CLI invocations (and an explicit --output) keep their deterministic path.
+    let prompt_save = !run.cli && run.output.is_none();
     let output = match run.output.clone() {
         Some(p) => p,
-        None => cfg
-            .resolve_save_dir()
-            .join(format!("{}.mp4", capture::timestamp_name().replacen("Shot_", "Record_", 1))),
+        None if prompt_save => std::env::temp_dir().join("RustShot").join(&auto_name),
+        None => cfg.resolve_save_dir().join(&auto_name),
     };
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1347,6 +1470,32 @@ mod tests {
         assert_eq!(fmt_elapsed(65_000), "01:05");
         assert_eq!(fmt_elapsed(3_600_000), "60:00");
         assert_eq!(fmt_elapsed(59_999), "00:59");
+    }
+
+    #[test]
+    fn recording_move_and_unique_destination() {
+        let dir = std::env::temp_dir().join(format!("rustshot_rec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        std::fs::write(&src, b"video-bytes").unwrap();
+        let dst = dir.join("sub").join("out.mp4");
+        move_recording(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"video-bytes");
+        // Moving onto an existing file replaces it (the save dialog already
+        // confirmed the overwrite).
+        let src2 = dir.join("src2.mp4");
+        std::fs::write(&src2, b"new").unwrap();
+        move_recording(&src2, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        // Cancel fallback never clobbers an existing recording.
+        assert_eq!(unique_destination(&dir, "out.mp4"), dir.join("out.mp4"));
+        std::fs::write(dir.join("out.mp4"), b"x").unwrap();
+        assert_eq!(unique_destination(&dir, "out.mp4"), dir.join("out_2.mp4"));
+        std::fs::write(dir.join("out_2.mp4"), b"x").unwrap();
+        assert_eq!(unique_destination(&dir, "out.mp4"), dir.join("out_3.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
