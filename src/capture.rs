@@ -115,6 +115,113 @@ pub fn capture_screen(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String>
     }
 }
 
+/// Reusable GDI capture surface for the recorder: one memory DC with a
+/// 32bpp top-down DIB section selected, so each frame is just a single
+/// `BitBlt` into the DIB (no CreateDIBSection/GetDIBits copies or per-frame
+/// allocations). `bytes()` exposes BGRA data, stride = width * 4.
+pub struct CaptureSurface {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut c_void,
+    w: i32,
+    h: i32,
+}
+
+// Only ever used from the single recorder worker thread; the raw pointers are
+// GDI handles/bitmap memory owned by this struct.
+unsafe impl Send for CaptureSurface {}
+
+impl CaptureSurface {
+    pub fn new(w: i32, h: i32) -> Result<Self, String> {
+        if w <= 0 || h <= 0 {
+            return Err("invalid capture size".into());
+        }
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC failed".into());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(null_mut(), screen_dc);
+                return Err("CreateCompatibleDC failed".into());
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err("CreateDIBSection failed".into());
+            }
+            let old = SelectObject(mem_dc, bmp as HGDIOBJ);
+            Ok(Self {
+                screen_dc,
+                mem_dc,
+                bmp,
+                old,
+                bits,
+                w,
+                h,
+            })
+        }
+    }
+
+    /// Blit screen rect `(x, y)` of the configured size into the DIB.
+    pub fn grab(&mut self, x: i32, y: i32) -> Result<(), String> {
+        let blt = unsafe {
+            BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.w,
+                self.h,
+                self.screen_dc,
+                x,
+                y,
+                SRCCOPY | CAPTUREBLT,
+            )
+        };
+        if blt == 0 {
+            return Err("BitBlt failed".into());
+        }
+        Ok(())
+    }
+
+    /// BGRA pixels of the last grabbed frame (top-down, alpha ignored).
+    pub fn bytes(&self) -> &[u8] {
+        let len = self.w as usize * self.h as usize * 4;
+        unsafe { std::slice::from_raw_parts(self.bits as *const u8, len) }
+    }
+}
+
+impl Drop for CaptureSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old.is_null() {
+                SelectObject(self.mem_dc, self.old);
+            }
+            if !self.bmp.is_null() {
+                DeleteObject(self.bmp as HGDIOBJ);
+            }
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+            }
+            if !self.screen_dc.is_null() {
+                ReleaseDC(null_mut(), self.screen_dc);
+            }
+        }
+    }
+}
+
 /// Put an opaque RGBA image on the Windows clipboard as CF_DIB (32bpp, bottom-up).
 pub fn copy_rgba_to_clipboard(w: i32, h: i32, rgba: &[u8]) -> bool {
     if w <= 0 || h <= 0 || rgba.len() < (w as usize) * (h as usize) * 4 {

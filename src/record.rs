@@ -81,6 +81,7 @@ pub fn nv12_len(w: usize, h: usize) -> usize {
 /// Convert an opaque RGBA frame to NV12 (Y plane followed by interleaved UV)
 /// using BT.709 limited-range coefficients and 2x2 chroma averaging.
 /// `w` and `h` must be even and `out.len() == nv12_len(w, h)`.
+#[allow(dead_code)] // kept as the reference implementation for tests
 pub fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize, out: &mut [u8]) {
     let (cw, ch) = (w / 2, h / 2);
     debug_assert!(w % 2 == 0 && h % 2 == 0);
@@ -116,6 +117,51 @@ pub fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize, out: &mut [u8]) {
                 }
             }
             // Average of 4 pixels then /256, rounded.
+            let u = ((su + 512) >> 10) + 128;
+            let v = ((sv + 512) >> 10) + 128;
+            let i = (cy * cw + cx) * 2;
+            uv_plane[i] = u.clamp(0, 255) as u8;
+            uv_plane[i + 1] = v.clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Same as `rgba_to_nv12`, but reads 32bpp BGRA (GDI DIB order, alpha ignored)
+/// so the recorder can convert straight from the capture surface without an
+/// intermediate RGBA copy.
+pub fn bgra_to_nv12(bgra: &[u8], w: usize, h: usize, out: &mut [u8]) {
+    let (cw, ch) = (w / 2, h / 2);
+    debug_assert!(w % 2 == 0 && h % 2 == 0);
+    debug_assert!(out.len() >= nv12_len(w, h));
+    let (y_plane, uv_plane) = out.split_at_mut(w * h);
+
+    for y in 0..h {
+        let src = &bgra[y * w * 4..(y + 1) * w * 4];
+        let dst = &mut y_plane[y * w..(y + 1) * w];
+        for x in 0..w {
+            let b = src[x * 4] as i32;
+            let g = src[x * 4 + 1] as i32;
+            let r = src[x * 4 + 2] as i32;
+            let yy = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+            dst[x] = yy.clamp(0, 255) as u8;
+        }
+    }
+
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let mut su = 0i32;
+            let mut sv = 0i32;
+            for dy in 0..2 {
+                let row = (cy * 2 + dy) * w * 4;
+                for dx in 0..2 {
+                    let i = row + (cx * 2 + dx) * 4;
+                    let b = bgra[i] as i32;
+                    let g = bgra[i + 1] as i32;
+                    let r = bgra[i + 2] as i32;
+                    su += -26 * r - 87 * g + 113 * b;
+                    sv += 113 * r - 102 * g - 11 * b;
+                }
+            }
             let u = ((su + 512) >> 10) + 128;
             let v = ((sv + 512) >> 10) + 128;
             let i = (cy * cw + cx) * 2;
@@ -382,12 +428,20 @@ fn worker_inner(spec: &RecordSpec, ctl: &WorkerControl) -> Result<u32, String> {
     let frame_dur = (10_000_000i64 / fps).max(1); // 100ns units
     let pts_of = |slot: i64| -> i64 { ((slot as i128 * 10_000_000) / fps as i128) as i64 };
 
+    let mut cap = capture::CaptureSurface::new(w as i32, h as i32)?;
     let mut nv12 = vec![0u8; nv12_len(w, h)];
     let mut prev_nv12 = vec![0u8; nv12_len(w, h)];
     let mut have_prev = false;
     let mut frames: u32 = 0;
     let mut next_slot: i64 = 0;
     let mut fails: u32 = 0;
+    // Pacing diagnostics: repeated frames mean capture+encode fell behind.
+    let mut dup_frames: u32 = 0;
+    let mut max_late_slots: i64 = 0;
+    let mut captures: u32 = 0;
+    let mut us_cap: u128 = 0;
+    let mut us_conv: u128 = 0;
+    let mut us_write: u128 = 0;
 
     let start = Instant::now();
     let mut paused_total = Duration::ZERO;
@@ -423,20 +477,24 @@ fn worker_inner(spec: &RecordSpec, ctl: &WorkerControl) -> Result<u32, String> {
         }
 
         let r = spec.region;
-        let rgba = match capture::capture_screen(r.x, r.y, r.w, r.h) {
-            Ok(v) => {
-                fails = 0;
-                v
+        let t_cap = Instant::now();
+        if let Err(e) = cap.grab(r.x, r.y) {
+            fails += 1;
+            if fails >= 8 {
+                return Err(format!("抓屏失败: {e}"));
             }
-            Err(e) => {
-                fails += 1;
-                if fails >= 8 {
-                    return Err(format!("抓屏失败: {e}"));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-        };
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        fails = 0;
+        captures += 1;
+        us_cap += t_cap.elapsed().as_micros();
+
+        // Convert straight from the DIB section (BGRA) before the pacing
+        // logic so the borrow of `cap` ends here.
+        let t_conv = Instant::now();
+        bgra_to_nv12(cap.bytes(), w, h, &mut nv12);
+        us_conv += t_conv.elapsed().as_micros();
 
         // Keep constant frame rate: if capture fell behind, repeat the previous
         // frame for the missed slots (capped to 2 seconds of catch-up per tick).
@@ -446,25 +504,37 @@ fn worker_inner(spec: &RecordSpec, ctl: &WorkerControl) -> Result<u32, String> {
         } else {
             0
         };
+        if due_slot - target_slot > max_late_slots {
+            max_late_slots = due_slot - target_slot;
+        }
         if have_prev {
             for s in next_slot..target_slot {
                 unsafe {
                     write_nv12(&writer, stream, &prev_nv12, pts_of(s), frame_dur)?;
                 }
                 frames += 1;
+                dup_frames += 1;
             }
         }
 
-        rgba_to_nv12(&rgba, w, h, &mut nv12);
+        let t_write = Instant::now();
         unsafe {
             write_nv12(&writer, stream, &nv12, pts_of(target_slot), frame_dur)?;
         }
+        us_write += t_write.elapsed().as_micros();
         frames += 1;
         next_slot = target_slot + 1;
         std::mem::swap(&mut nv12, &mut prev_nv12);
         have_prev = true;
     }
 
+    let c = captures.max(1) as u128;
+    crate::log(&format!(
+        "record pacing: frames={frames} captures={captures} dupes={dup_frames} max_late_slots={max_late_slots} avg_ms cap={:.1} conv={:.1} write={:.1}",
+        us_cap as f64 / c as f64 / 1000.0,
+        us_conv as f64 / c as f64 / 1000.0,
+        us_write as f64 / c as f64 / 1000.0,
+    ));
     if ctl.cancel.load(Ordering::Relaxed) {
         // Leave the partial file for the UI thread to delete after `writer` drops.
         drop(writer);
@@ -1395,6 +1465,27 @@ mod tests {
         assert!((15_000_000..22_000_000).contains(&hd), "hd={hd}");
         assert_eq!(default_bitrate(8000, 4000, 60), 50_000_000);
         assert!(default_bitrate(800, 600, 30) > default_bitrate(800, 600, 15));
+    }
+
+    #[test]
+    fn bgra_to_nv12_matches_rgba_to_nv12() {
+        let (w, h) = (8usize, 6usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = (i * 7 % 256) as u8;
+            px[1] = (i * 13 % 256) as u8;
+            px[2] = (i * 29 % 256) as u8;
+            px[3] = 255;
+        }
+        let mut out_rgba = vec![0u8; nv12_len(w, h)];
+        rgba_to_nv12(&rgba, w, h, &mut out_rgba);
+        let mut bgra = rgba.clone();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let mut out_bgra = vec![0u8; nv12_len(w, h)];
+        bgra_to_nv12(&bgra, w, h, &mut out_bgra);
+        assert_eq!(out_rgba, out_bgra);
     }
 
     #[test]
