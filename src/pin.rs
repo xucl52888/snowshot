@@ -19,6 +19,7 @@ use crate::capture;
 use crate::geom::IRect;
 use crate::overlay::present_pixmap;
 use crate::render;
+use crate::theme;
 
 const PIN_CLASS: &str = "RustShotPin";
 const PIN_TITLE: &str = "RustShot Pin";
@@ -191,7 +192,8 @@ fn render_pin(pin: &mut Pin) {
     } else if let Some(scaled) = render::scale_pixmap(&pin.image, w as u32, h as u32) {
         render::copy_pixmap(&mut pin.frame, &scaled);
     }
-    // 1px accent border so the pin reads as a separate object on any background.
+    // Frame: dark contact line + a quiet accent hairline just inside it, so
+    // the pin reads as a separate object on any background.
     render::stroke_round_rect(
         &mut pin.frame,
         0.5,
@@ -200,39 +202,33 @@ fn render_pin(pin: &mut Pin) {
         h as f32 - 1.0,
         0.0,
         1.0,
-        [47, 155, 255, 210],
+        [0, 0, 0, 120],
     );
-    // Close badge (top-right), highlighted on hover.
+    render::stroke_round_rect(
+        &mut pin.frame,
+        1.5,
+        1.5,
+        w as f32 - 3.0,
+        h as f32 - 3.0,
+        0.0,
+        1.0,
+        theme::alpha_over(theme::ACCENT, 0.62),
+    );
+    // Close badge (top-right): frosted dark disc, solid red once hovered.
     let bx = (w - BADGE - BADGE_MARGIN) as f32;
     let by = BADGE_MARGIN as f32;
-    let bg = if pin.hover_close {
-        [235, 70, 60, 235]
-    } else {
-        [20, 21, 26, 190]
-    };
-    render::fill_round_rect(&mut pin.frame, bx, by, BADGE as f32, BADGE as f32, 7.0, bg);
     let cx = bx + BADGE as f32 / 2.0;
     let cy = by + BADGE as f32 / 2.0;
-    let r = 5.5;
-    draw_x(&mut pin.frame, cx, cy, r, [255, 255, 255, 240]);
-    present_pixmap(pin.hwnd, &pin.frame, &mut pin.present);
-}
-
-fn draw_x(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, color: [u8; 4]) {
-    // tiny diagonal strokes using 2px thick lines drawn as thin rotated rects.
-    let pts = [
-        ((cx - r, cy - r), (cx + r, cy + r)),
-        ((cx + r, cy - r), (cx - r, cy + r)),
-    ];
-    for ((x0, y0), (x1, y1)) in pts {
-        let steps = 12;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let x = x0 + (x1 - x0) * t;
-            let y = y0 + (y1 - y0) * t;
-            render::fill_round_rect(pix, x - 1.0, y - 1.0, 2.0, 2.0, 1.0, color);
-        }
+    let r = BADGE as f32 / 2.0 - 0.5;
+    if pin.hover_close {
+        render::fill_circle(&mut pin.frame, cx, cy, r + 1.5, theme::alpha_over(theme::DANGER, 0.26));
+        render::fill_circle(&mut pin.frame, cx, cy, r, theme::DANGER);
+    } else {
+        render::fill_circle(&mut pin.frame, cx, cy, r, [18, 19, 25, 178]);
+        render::stroke_circle(&mut pin.frame, cx, cy, r - 0.5, 1.0, [255, 255, 255, 56]);
     }
+    render::draw_cross_icon(&mut pin.frame, cx, cy, [255, 255, 255, 248], 0.68);
+    present_pixmap(pin.hwnd, &pin.frame, &mut pin.present);
 }
 
 fn in_close_badge(pin: &Pin, x: i32, y: i32) -> bool {

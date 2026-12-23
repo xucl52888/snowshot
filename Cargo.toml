@@ -1,6 +1,6 @@
 [package]
 name = "rustshot"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 description = "A lightweight native screenshot tool written in Rust (inspired by SnowAir)"
 

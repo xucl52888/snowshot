@@ -57,9 +57,8 @@ impl Drop for GdiGuard {
     }
 }
 
-fn make_font(px_height: f32, bold: bool) -> HFONT {
+fn make_font(px_height: f32, weight: u32) -> HFONT {
     let h = -(px_height.round().max(8.0) as i32);
-    let weight = if bold { 700 } else { 400 };
     unsafe {
         // "Microsoft YaHei UI" first (best CJK rendering on Win10/11), GDI falls
         // back to the default GUI font if it is missing.
@@ -70,7 +69,7 @@ fn make_font(px_height: f32, bold: bool) -> HFONT {
                 0,
                 0,
                 0,
-                weight,
+                weight as i32,
                 0,
                 0,
                 0,
@@ -90,7 +89,8 @@ fn make_font(px_height: f32, bold: bool) -> HFONT {
 }
 
 /// Rasterise a single line of text. Returns a grayscale coverage mask.
-pub fn rasterize(text: &str, px_height: f32, bold: bool) -> Option<TextMask> {
+/// `weight` follows the GDI convention (400 regular, 600 semibold, 700 bold).
+pub fn rasterize(text: &str, px_height: f32, weight: u32) -> Option<TextMask> {
     let line: String = text.replace(['\r', '\n'], " ").trim().to_string();
     if line.is_empty() {
         return None;
@@ -107,7 +107,7 @@ pub fn rasterize(text: &str, px_height: f32, bold: bool) -> Option<TextMask> {
         if dc.is_null() {
             return None;
         }
-        let font = make_font(px_height, bold);
+        let font = make_font(px_height, weight);
         if font.is_null() {
             DeleteDC(dc);
             return None;
@@ -197,25 +197,35 @@ pub fn rasterize(text: &str, px_height: f32, bold: bool) -> Option<TextMask> {
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<(String, i32), Rc<TextMask>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<HashMap<(String, i32, u32), Rc<TextMask>>> = RefCell::new(HashMap::new());
 }
 
-/// Cached rasterisation keyed by (text, pixel height). Masks are small, so an
-/// unbounded map is fine for a short-lived screenshot session.
-pub fn rasterize_cached(text: &str, px_height: f32) -> Option<Rc<TextMask>> {
-    let key = (text.to_string(), px_height.round() as i32);
+/// Cached rasterisation keyed by (text, pixel height, weight). Masks are small,
+/// so an unbounded map is fine for a short-lived screenshot session.
+pub fn rasterize_cached_weight(text: &str, px_height: f32, weight: u32) -> Option<Rc<TextMask>> {
+    let key = (text.to_string(), px_height.round() as i32, weight);
     if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Some(hit);
     }
-    let mask = Rc::new(rasterize(text, px_height, false)?);
+    let mask = Rc::new(rasterize(text, px_height, weight)?);
     CACHE.with(|c| {
         let mut map = c.borrow_mut();
-        if map.len() > 256 {
+        if map.len() > 384 {
             map.clear();
         }
         map.insert(key, mask.clone());
     });
     Some(mask)
+}
+
+/// Regular-weight cached text.
+pub fn rasterize_cached(text: &str, px_height: f32) -> Option<Rc<TextMask>> {
+    rasterize_cached_weight(text, px_height, 400)
+}
+
+/// Semibold cached text (headings, numbers, keycaps).
+pub fn rasterize_semibold(text: &str, px_height: f32) -> Option<Rc<TextMask>> {
+    rasterize_cached_weight(text, px_height, 600)
 }
 
 pub fn clear_cache() {

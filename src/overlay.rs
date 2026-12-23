@@ -20,8 +20,9 @@ use crate::geom::{hit_handle, move_rect_clamped, resize_rect, Handle, IRect};
 use crate::model::{
     next_number, Shape, ShapeKind, ShapeStore, Tool, DEFAULT_STROKE_WIDTH, PALETTE, STROKE_WIDTHS,
 };
-use crate::render::{self, BtnAction, Panel, Toolbar};
+use crate::render::{self, BtnAction, Panel, Toolbar, ToolbarFx};
 use crate::text;
+use crate::theme;
 
 const OVERLAY_CLASS: &str = "RustShotOverlay";
 const OVERLAY_TITLE: &str = "RustShot Overlay";
@@ -29,6 +30,14 @@ const EDIT_CLASS: &str = "EDIT";
 
 const WM_APP_TEXT_COMMIT: u32 = WM_APP + 50;
 const WM_APP_TEXT_CANCEL: u32 = WM_APP + 51;
+
+/// Overlay motion timers (redraw happens only while something is animating).
+const ANIM_TIMER_ID: usize = 1;
+const ANIM_TICK_MS: u32 = 16;
+const TOOLBAR_IN_MS: f32 = 190.0;
+const PANEL_IN_MS: f32 = 140.0;
+const PILL_MS: f32 = 170.0;
+const HINT_IN_MS: f32 = 320.0;
 
 const IDC_MSG_CROSS: PCWSTR = IDC_CROSS;
 const IDC_MSG_ARROW: PCWSTR = IDC_ARROW;
@@ -92,6 +101,16 @@ struct TextEdit {
     y: i32,
 }
 
+/// Sliding accent pill behind the active drawing tool.
+#[derive(Clone, Copy)]
+struct PillAnim {
+    from_x: f32,
+    from_w: f32,
+    to_x: f32,
+    to_w: f32,
+    start: Instant,
+}
+
 struct Session {
     hwnd: HWND,
     sw: i32,
@@ -113,9 +132,19 @@ struct Session {
     live_shapes: Option<Vec<Shape>>,
     drag: Option<Drag>,
     hover_btn: Option<usize>,
+    /// Eased hover intensity per toolbar button.
+    hover_amt: Vec<f32>,
+    press_btn: Option<usize>,
+    /// 0..=1 entrance progress of the toolbar / width panel / hint.
+    appear: f32,
+    panel_appear: f32,
+    hint_appear: f32,
+    anim_last: Instant,
+    pill: Option<PillAnim>,
     size_open: bool,
     panel: Option<Panel>,
     hover_panel: Option<usize>,
+    hover_panel_amt: Vec<f32>,
     toolbar: Option<Toolbar>,
     edit: Option<TextEdit>,
     last_down: Option<(i32, i32, Instant)>,
@@ -201,9 +230,17 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         live_shapes: None,
         drag: None,
         hover_btn: None,
+        hover_amt: Vec::new(),
+        press_btn: None,
+        appear: 1.0,
+        panel_appear: 0.0,
+        hint_appear: 0.0,
+        anim_last: Instant::now(),
+        pill: None,
         size_open: false,
         panel: None,
         hover_panel: None,
+        hover_panel_amt: Vec::new(),
         toolbar: None,
         edit: None,
         last_down: None,
@@ -231,6 +268,7 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         SetWindowPos(hwnd, HWND_TOPMOST, ox, oy, sw, sh, SWP_SHOWWINDOW);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
+        SetTimer(hwnd, ANIM_TIMER_ID, ANIM_TICK_MS, None);
     }
     SESSION.with(|c| {
         if let Some(s) = c.borrow_mut().as_mut() {
@@ -276,6 +314,31 @@ fn redraw(s: &mut Session) {
     if s.stage == Stage::Adjust && s.drag.is_none() && s.edit.is_none() {
         if let Some(sel) = s.sel {
             let tb = render::layout_toolbar(&sel, s.sw, s.sh);
+            let pill_xy = match s.pill {
+                Some(p) => {
+                    let t = ((Instant::now().duration_since(p.start).as_secs_f32() * 1000.0)
+                        / PILL_MS)
+                        .clamp(0.0, 1.0);
+                    let e = theme::ease_out_cubic(t);
+                    Some((
+                        p.from_x + (p.to_x - p.from_x) * e,
+                        p.from_w + (p.to_w - p.from_w) * e,
+                    ))
+                }
+                None => tb
+                    .buttons
+                    .iter()
+                    .find(|b| b.action == BtnAction::Tool(s.tool))
+                    .map(|b| (b.rect.x as f32, b.rect.w as f32)),
+            };
+            let e_appear = theme::ease_out_cubic(s.appear);
+            let fx = ToolbarFx {
+                hover: &s.hover_amt,
+                pressed: if s.stage == Stage::Adjust { s.press_btn } else { None },
+                selected_pill: pill_xy,
+                appear: e_appear,
+                lift: (1.0 - e_appear) * 10.0,
+            };
             render::draw_toolbar(
                 &mut s.frame,
                 &tb,
@@ -285,11 +348,19 @@ fn redraw(s: &mut Session) {
                 s.store.can_undo(),
                 s.store.can_redo(),
                 s.size_open,
-                s.hover_btn,
+                &fx,
             );
             if s.size_open {
                 let panel = render::layout_width_panel(&tb, s.sw, s.sh);
-                render::draw_width_panel(&mut s.frame, &panel, s.stroke, s.hover_panel);
+                let pe = theme::ease_out_cubic(s.panel_appear);
+                render::draw_width_panel(
+                    &mut s.frame,
+                    &panel,
+                    s.stroke,
+                    &s.hover_panel_amt,
+                    pe,
+                    (1.0 - pe) * 6.0,
+                );
                 s.panel = Some(panel);
             } else {
                 s.panel = None;
@@ -312,24 +383,210 @@ fn redraw(s: &mut Session) {
 }
 
 fn draw_hint(s: &mut Session) {
-    let msg = "拖动框选区域   ·   Enter / 双击 完成   ·   Esc 取消";
-    if let Some(mask) = text::rasterize_cached(msg, 14.0) {
-        let pad_x = 14.0;
-        let pad_y = 9.0;
-        let w = mask.width as f32 + pad_x * 2.0;
-        let h = mask.height as f32 + pad_y * 2.0;
-        let x = ((s.sw as f32 - w) / 2.0).max(6.0);
-        let y = 22.0;
-        render::fill_round_rect(&mut s.frame, x, y, w, h, 10.0, [22, 23, 28, 225]);
-        render::stroke_round_rect(&mut s.frame, x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.0, 1.0, [255, 255, 255, 36]);
-        render::blend_mask(
-            &mut s.frame,
-            &mask,
-            (x + pad_x) as i32,
-            (y + pad_y) as i32,
-            [240, 240, 246, 255],
-        );
+    let e = theme::ease_out_cubic(s.hint_appear);
+    if e <= 0.01 {
+        return;
     }
+    const PX: f32 = 13.0;
+    const CAP_PX: f32 = 12.0;
+    let Some(label_m) = text::rasterize_cached("拖动框选区域", PX) else {
+        return;
+    };
+    let Some(enter_m) = text::rasterize_semibold("Enter", CAP_PX) else {
+        return;
+    };
+    let Some(esc_m) = text::rasterize_semibold("Esc", CAP_PX) else {
+        return;
+    };
+    let Some(done_m) = text::rasterize_cached("完成", PX) else {
+        return;
+    };
+    let Some(cancel_m) = text::rasterize_cached("取消", PX) else {
+        return;
+    };
+
+    let cap_h = 22.0;
+    let cap_pad = 7.0;
+    let enter_w = enter_m.width as f32 + cap_pad * 2.0;
+    let esc_w = esc_m.width as f32 + cap_pad * 2.0;
+    let (dot_w, gap, sub_gap, pad_x, row_h) = (4.0_f32, 9.0_f32, 5.0_f32, 14.0_f32, 36.0_f32);
+    let content_w = label_m.width as f32
+        + gap
+        + dot_w
+        + gap
+        + enter_w
+        + sub_gap
+        + done_m.width as f32
+        + gap
+        + dot_w
+        + gap
+        + esc_w
+        + sub_gap
+        + cancel_m.width as f32;
+    let w = content_w + pad_x * 2.0;
+    let x = ((s.sw as f32 - w) / 2.0).max(6.0);
+    let y = 20.0 - 6.0 * (1.0 - e);
+    let a = e;
+
+    render::fill_round_rect(&mut s.frame, x, y + 1.0, w, row_h, 12.0, [0, 0, 0, (74.0 * a) as u8]);
+    render::fill_round_rect_gradient(
+        &mut s.frame,
+        x,
+        y,
+        w,
+        row_h,
+        12.0,
+        theme::with_alpha(theme::SURFACE_TOP, 0.96 * a),
+        theme::with_alpha(theme::SURFACE_BOTTOM, 0.96 * a),
+    );
+    render::stroke_round_rect(
+        &mut s.frame,
+        x + 0.5,
+        y + 0.5,
+        w - 1.0,
+        row_h - 1.0,
+        11.5,
+        1.0,
+        theme::with_alpha(theme::EDGE_BORDER, a),
+    );
+
+    let cy = y + row_h / 2.0;
+    let mut cx = x + pad_x;
+    let blend = |frame: &mut Pixmap, m: &text::TextMask, mx: f32, color: [u8; 4]| {
+        render::blend_mask(
+            frame,
+            m,
+            mx.round() as i32,
+            (cy - m.height as f32 / 2.0).round() as i32,
+            color,
+        );
+    };
+    let dot = |frame: &mut Pixmap, at: f32| {
+        render::fill_round_rect(
+            frame,
+            at,
+            cy - dot_w / 2.0,
+            dot_w,
+            dot_w,
+            dot_w / 2.0,
+            theme::with_alpha(theme::TEXT_MUTED, a),
+        );
+    };
+
+    // 1) leading label
+    blend(&mut s.frame, &label_m, cx, theme::with_alpha(theme::TEXT_SECONDARY, a));
+    cx += label_m.width as f32 + gap;
+
+    // 2) [Enter] 完成
+    dot(&mut s.frame, cx);
+    cx += dot_w + gap;
+    let cap_y = cy - cap_h / 2.0;
+    render::fill_round_rect(&mut s.frame, cx, cap_y + 1.0, enter_w, cap_h, 6.0, [0, 0, 0, (90.0 * a) as u8]);
+    render::fill_round_rect(&mut s.frame, cx, cap_y, enter_w, cap_h, 6.0, [255, 255, 255, (30.0 * a) as u8]);
+    render::stroke_round_rect(
+        &mut s.frame,
+        cx + 0.5,
+        cap_y + 0.5,
+        enter_w - 1.0,
+        cap_h - 1.0,
+        5.5,
+        1.0,
+        [255, 255, 255, (48.0 * a) as u8],
+    );
+    blend(&mut s.frame, &enter_m, cx + cap_pad, theme::with_alpha(theme::TEXT_PRIMARY, a));
+    cx += enter_w + sub_gap;
+    blend(&mut s.frame, &done_m, cx, theme::with_alpha(theme::TEXT_SECONDARY, a));
+    cx += done_m.width as f32 + gap;
+
+    // 3) [Esc] 取消
+    dot(&mut s.frame, cx);
+    cx += dot_w + gap;
+    render::fill_round_rect(&mut s.frame, cx, cap_y + 1.0, esc_w, cap_h, 6.0, [0, 0, 0, (90.0 * a) as u8]);
+    render::fill_round_rect(&mut s.frame, cx, cap_y, esc_w, cap_h, 6.0, [255, 255, 255, (30.0 * a) as u8]);
+    render::stroke_round_rect(
+        &mut s.frame,
+        cx + 0.5,
+        cap_y + 0.5,
+        esc_w - 1.0,
+        cap_h - 1.0,
+        5.5,
+        1.0,
+        [255, 255, 255, (48.0 * a) as u8],
+    );
+    blend(&mut s.frame, &esc_m, cx + cap_pad, theme::with_alpha(theme::TEXT_PRIMARY, a));
+    cx += esc_w + sub_gap;
+    blend(&mut s.frame, &cancel_m, cx, theme::with_alpha(theme::TEXT_SECONDARY, a));
+}
+
+/// Advance every overlay animation by one timer tick. Returns true when the
+/// frame needs repainting.
+fn tick_motion(s: &mut Session) -> bool {
+    let now = Instant::now();
+    let dt = now.duration_since(s.anim_last).as_secs_f32() * 1000.0;
+    s.anim_last = now;
+    if dt <= 0.0 {
+        return false;
+    }
+    let mut changed = false;
+
+    if s.stage == Stage::Select && s.hint_appear < 1.0 {
+        s.hint_appear = (s.hint_appear + dt / HINT_IN_MS).min(1.0);
+        changed = true;
+    }
+
+    if s.stage == Stage::Adjust && s.drag.is_none() && s.edit.is_none() {
+        if s.appear < 1.0 {
+            s.appear = (s.appear + dt / TOOLBAR_IN_MS).min(1.0);
+            changed = true;
+        }
+        if s.size_open && s.panel_appear < 1.0 {
+            s.panel_appear = (s.panel_appear + dt / PANEL_IN_MS).min(1.0);
+            changed = true;
+        }
+    }
+    if !s.size_open && s.panel_appear != 0.0 {
+        s.panel_appear = 0.0;
+    }
+
+    // Ease hover intensity per toolbar button.
+    let n = s.toolbar.as_ref().map(|t| t.buttons.len()).unwrap_or(0);
+    if s.hover_amt.len() != n {
+        s.hover_amt.resize(n, 0.0);
+        changed = true;
+    }
+    for i in 0..n {
+        let target = if s.hover_btn == Some(i) { 1.0 } else { 0.0 };
+        let cur = s.hover_amt[i];
+        if (cur - target).abs() > 0.002 {
+            let next = theme::approach(cur, target, dt, 46.0);
+            s.hover_amt[i] = if (next - target).abs() < 0.004 { target } else { next };
+            changed = true;
+        }
+    }
+
+    // Ease hover intensity per width-panel button.
+    let pm = if s.size_open && s.panel.is_some() { 4 } else { 0 };
+    if s.hover_panel_amt.len() != pm {
+        s.hover_panel_amt.resize(pm, 0.0);
+        changed = true;
+    }
+    for i in 0..pm {
+        let target = if s.hover_panel == Some(i) { 1.0 } else { 0.0 };
+        let cur = s.hover_panel_amt[i];
+        if (cur - target).abs() > 0.002 {
+            let next = theme::approach(cur, target, dt, 40.0);
+            s.hover_panel_amt[i] = if (next - target).abs() < 0.004 { target } else { next };
+            changed = true;
+        }
+    }
+
+    if let Some(p) = s.pill {
+        if now.duration_since(p.start).as_secs_f32() * 1000.0 >= PILL_MS {
+            s.pill = None;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn present(s: &mut Session) {
@@ -651,18 +908,20 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
 
     // 2) Toolbar buttons.
     if s.stage == Stage::Adjust {
-        if let Some(tb) = s.toolbar.as_ref() {
-            if let Some(idx) = render::hit_toolbar(tb, x, y) {
-                click_button(s, idx);
-                return;
-            }
+        if let Some(idx) = s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, x, y)) {
+            s.press_btn = Some(idx);
+            click_button(s, idx);
+            return;
         }
     }
+    s.press_btn = None;
 
     // 3) Any other click dismisses an open width panel and proceeds normally.
     if s.size_open {
         s.size_open = false;
         s.hover_panel = None;
+        s.panel_appear = 0.0;
+        s.hover_panel_amt.clear();
         redraw(s);
     }
 
@@ -681,6 +940,10 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
             s.drag = Some(Drag::NewSel { start: (px, py) });
             s.hover_btn = None;
             s.toolbar = None;
+            s.pill = None;
+            s.panel = None;
+            s.press_btn = None;
+            s.hover_amt.clear();
             unsafe {
                 SetCapture(s.hwnd);
             }
@@ -725,6 +988,9 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                     s.current = None;
                     s.live_shapes = None;
                     s.toolbar = None;
+                    s.pill = None;
+                    s.press_btn = None;
+                    s.hover_amt.clear();
                     s.drag = Some(Drag::NewSel { start: (px, py) });
                     unsafe {
                         SetCapture(s.hwnd);
@@ -861,6 +1127,10 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
 }
 
 fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
+    if s.press_btn.is_some() {
+        s.press_btn = None;
+        redraw(s);
+    }
     let Some(drag) = s.drag.take() else {
         return;
     };
@@ -890,6 +1160,13 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
                 s.live_shapes = None;
                 s.tool = Tool::Select;
                 s.hover_btn = None;
+                s.press_btn = None;
+                s.pill = None;
+                s.appear = 0.0;
+                s.panel_appear = 0.0;
+                s.hover_amt.clear();
+                s.hover_panel_amt.clear();
+                s.anim_last = Instant::now();
             } else {
                 s.sel = None;
                 s.stage = Stage::Select;
@@ -925,12 +1202,36 @@ fn click_button(s: &mut Session, idx: usize) {
     };
     match btn.action {
         BtnAction::Tool(t) => {
+            let old_tool = s.tool;
             s.tool = t;
             if s.size_open {
                 s.size_open = false;
                 s.hover_panel = None;
+                s.panel_appear = 0.0;
+                s.hover_panel_amt.clear();
             }
             s.hover_btn = Some(idx);
+            // Slide the accent pill from the previous tool to the new one.
+            if old_tool != t {
+                let rect_of = |tool: Tool| {
+                    s.toolbar.as_ref().and_then(|tb| {
+                        tb.buttons
+                            .iter()
+                            .find(|b| b.action == BtnAction::Tool(tool))
+                            .map(|b| (b.rect.x as f32, b.rect.w as f32))
+                    })
+                };
+                s.pill = match (rect_of(old_tool), rect_of(t)) {
+                    (Some((fx, fw)), Some((tx, tw))) => Some(PillAnim {
+                        from_x: fx,
+                        from_w: fw,
+                        to_x: tx,
+                        to_w: tw,
+                        start: Instant::now(),
+                    }),
+                    _ => None,
+                };
+            }
             redraw(s);
         }
         BtnAction::Color(i) => {
@@ -942,6 +1243,8 @@ fn click_button(s: &mut Session, idx: usize) {
             s.size_open = !s.size_open;
             s.hover_panel = None;
             s.hover_btn = Some(idx);
+            s.panel_appear = 0.0;
+            s.hover_panel_amt.clear();
             redraw(s);
         }
         BtnAction::Width(_) => {
@@ -1002,6 +1305,8 @@ fn click_panel(s: &mut Session, idx: usize) {
         s.stroke = STROKE_WIDTHS[i.min(STROKE_WIDTHS.len() - 1)];
         s.size_open = false;
         s.hover_panel = None;
+        s.panel_appear = 0.0;
+        s.hover_panel_amt.clear();
         crate::log(&format!("stroke width -> {}", s.stroke));
         redraw(s);
     }
@@ -1020,6 +1325,8 @@ fn on_key_down(s: &mut Session, vk: u32) {
         if s.size_open {
             s.size_open = false;
             s.hover_panel = None;
+            s.panel_appear = 0.0;
+            s.hover_panel_amt.clear();
             redraw(s);
         } else {
             s.want_close = true;
@@ -1082,6 +1389,12 @@ unsafe extern "system" fn overlay_wndproc(
                 EndPaint(hwnd, &ps);
                 handled = Some(0);
             }
+            WM_TIMER => {
+                if wparam == ANIM_TIMER_ID && tick_motion(s) {
+                    redraw(s);
+                }
+                handled = Some(0);
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = cursor_pos(lparam);
                 on_mouse_move(s, x, y);
@@ -1102,6 +1415,8 @@ unsafe extern "system" fn overlay_wndproc(
                     if s.size_open {
                         s.size_open = false;
                         s.hover_panel = None;
+                        s.panel_appear = 0.0;
+                        s.hover_panel_amt.clear();
                         redraw(s);
                     } else {
                         s.want_close = true;
@@ -1140,7 +1455,10 @@ unsafe extern "system" fn overlay_wndproc(
             WM_SETCURSOR => {
                 let hit = (lparam & 0xFFFF) as u32;
                 if hit == HTCLIENT {
-                    let cursor = if s.stage == Stage::Select
+                    let over_control = s.hover_btn.is_some() || s.hover_panel.is_some();
+                    let cursor = if over_control {
+                        IDC_HAND
+                    } else if s.stage == Stage::Select
                         || s.tool.is_drawing()
                         || s.tool == Tool::Eraser
                     {
@@ -1158,6 +1476,9 @@ unsafe extern "system" fn overlay_wndproc(
                 handled = Some(0);
             }
             WM_DESTROY => {
+                unsafe {
+                    KillTimer(hwnd, ANIM_TIMER_ID);
+                }
                 handled = Some(0);
             }
             _ => {}

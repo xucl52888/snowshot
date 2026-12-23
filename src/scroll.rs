@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::capture;
 use crate::geom::IRect;
 use crate::render;
-use crate::text;
+use crate::theme;
 
 pub const TICK_MS: u32 = 50;
 const BAR_W: i32 = 452;
@@ -1186,6 +1186,8 @@ struct ScrollSession {
     status: String,
     warn: bool,
     hover: Option<usize>,
+    hover_amt: [f32; 3],
+    ui_last: Instant,
     fails: u32,
     btn_auto: IRect,
     btn_finish: IRect,
@@ -1220,82 +1222,179 @@ fn cursor_pos(lparam: LPARAM) -> (i32, i32) {
 
 fn redraw_bar(s: &mut ScrollSession) {
     let (bw, bh) = (BAR_W as f32, BAR_H as f32);
-    render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, [23, 24, 28, 255]);
-    render::stroke_round_rect(&mut s.frame, 0.5, 0.5, bw - 1.0, bh - 1.0, 9.0, 1.0, [255, 255, 255, 40]);
+    // Opaque base so the (non-transparent) window corners never go black.
+    render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, [22, 23, 29, 255]);
+    // Frosted dark bar: lighter top edge, deeper bottom, hairline border.
+    render::fill_round_rect_gradient(
+        &mut s.frame,
+        0.0,
+        0.0,
+        bw,
+        bh,
+        10.0,
+        [38, 40, 50, 255],
+        [22, 23, 29, 255],
+    );
+    render::stroke_round_rect(
+        &mut s.frame,
+        1.0,
+        1.0,
+        bw - 2.0,
+        bh - 2.0,
+        9.0,
+        1.0,
+        [255, 255, 255, 20],
+    );
+    render::stroke_round_rect(
+        &mut s.frame,
+        0.5,
+        0.5,
+        bw - 1.0,
+        bh - 1.0,
+        9.5,
+        1.0,
+        [255, 255, 255, 44],
+    );
 
-    // status dot
-    let dot = if s.warn {
-        [255, 204, 0, 255]
+    // Status dot with a soft glow while auto-scroll is running.
+    let (dot, pulse) = if s.warn {
+        (theme::WARNING, 0.0)
+    } else if s.auto_on {
+        (
+            theme::ACCENT,
+            theme::pulse(s.auto_started.elapsed().as_secs_f32() * 1000.0, 1300.0),
+        )
     } else {
-        [52, 199, 89, 255]
+        (theme::SUCCESS, 0.0)
     };
-    render::fill_round_rect(&mut s.frame, 14.0, 18.0, 8.0, 8.0, 4.0, dot);
-
-    // status text (clipped to the room left of the buttons)
-    let text_color = if s.warn {
-        [255, 214, 90, 255]
-    } else {
-        [236, 237, 243, 255]
-    };
-    if let Some(mask) = text::rasterize_cached(&s.status, 13.0) {
-        // hard-truncate long statuses to the room left of the buttons
-        let max_w = (s.btn_auto.x - 30 - 8).max(20);
-        let nw = mask.width.min(max_w);
-        if nw > 0 {
-            let h = mask.height;
-            let mut alpha = Vec::with_capacity((nw * h) as usize);
-            for y in 0..h {
-                alpha.extend_from_slice(
-                    &mask.alpha[(y * mask.width) as usize..(y * mask.width + nw) as usize],
-                );
-            }
-            let m = text::TextMask {
-                width: nw,
-                height: h,
-                alpha,
-            };
-            let ty = ((BAR_H - h) / 2).max(2);
-            render::blend_mask(&mut s.frame, &m, 30, ty, text_color);
-        }
+    if s.auto_on {
+        render::fill_circle(
+            &mut s.frame,
+            18.0,
+            22.0,
+            5.2 + 3.4 * pulse,
+            theme::alpha_over(dot, 0.26 * (1.0 - 0.55 * pulse)),
+        );
     }
+    render::fill_circle(
+        &mut s.frame,
+        18.0,
+        22.0,
+        4.0,
+        if s.auto_on {
+            theme::mix(dot, theme::ACCENT_BRIGHT, 0.35 + 0.65 * pulse)
+        } else {
+            dot
+        },
+    );
 
-    // buttons: auto-scroll toggle (2), finish (0), cancel (1)
+    // Status text, clipped to the room left of the buttons.
+    let text_color = if s.warn {
+        theme::WARNING
+    } else {
+        theme::mix(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, 0.75)
+    };
+    let max_w = (s.btn_auto.x - 34 - 8).max(20);
+    render::draw_text_clipped(&mut s.frame, &s.status, 13.0, 400, 32, 22, max_w, text_color);
+
+    // Buttons: auto-scroll toggle (2), finish (0), cancel (1).
     for (idx, rect, kind) in [
         (2usize, s.btn_auto, 0u8),
         (0usize, s.btn_finish, 1u8),
         (1usize, s.btn_cancel, 2u8),
     ] {
-        let hovered = s.hover == Some(idx);
-        let bg = if hovered {
-            [255, 255, 255, 34]
-        } else {
-            [255, 255, 255, 12]
-        };
-        render::fill_round_rect(
-            &mut s.frame,
-            rect.x as f32 + 1.0,
-            rect.y as f32 + 1.0,
-            rect.w as f32 - 2.0,
-            rect.h as f32 - 2.0,
-            8.0,
-            bg,
-        );
+        let hot = s.hover_amt[idx].clamp(0.0, 1.0);
         let cx = rect.x as f32 + rect.w as f32 / 2.0;
         let cy = rect.y as f32 + rect.h as f32 / 2.0;
         match kind {
             0 => {
+                // Neutral ghost button for play / pause.
+                let fill_a = (14.0 + 24.0 * hot).round() as u8;
+                let border_a = (26.0 + 40.0 * hot).round() as u8;
+                render::fill_round_rect(
+                    &mut s.frame,
+                    rect.x as f32 + 1.0,
+                    rect.y as f32 + 1.0,
+                    rect.w as f32 - 2.0,
+                    rect.h as f32 - 2.0,
+                    10.0,
+                    [255, 255, 255, fill_a],
+                );
+                render::stroke_round_rect(
+                    &mut s.frame,
+                    rect.x as f32 + 1.5,
+                    rect.y as f32 + 1.5,
+                    rect.w as f32 - 3.0,
+                    rect.h as f32 - 3.0,
+                    9.5,
+                    1.0,
+                    [255, 255, 255, border_a],
+                );
                 if s.auto_on {
-                    render::draw_pause_icon(&mut s.frame, cx, cy, [110, 190, 255, 255], 0.86);
+                    render::draw_pause_icon(
+                        &mut s.frame,
+                        cx,
+                        cy,
+                        theme::mix(theme::ACCENT, theme::ACCENT_BRIGHT, hot),
+                        0.80,
+                    );
                 } else {
-                    render::draw_play_icon(&mut s.frame, cx, cy, [236, 237, 243, 255], 0.86);
+                    render::draw_play_icon(
+                        &mut s.frame,
+                        cx + 1.0,
+                        cy,
+                        theme::mix(theme::TEXT_PRIMARY, [255, 255, 255, 255], hot),
+                        0.80,
+                    );
                 }
             }
-            1 => render::draw_check_icon(&mut s.frame, cx, cy, [52, 199, 89, 255], 0.92),
-            _ => render::draw_cross_icon(&mut s.frame, cx, cy, [255, 110, 100, 255], 0.92),
+            1 => {
+                let base = theme::mix(theme::SUCCESS, theme::SUCCESS_BRIGHT, hot);
+                if hot > 0.01 {
+                    render::fill_circle(
+                        &mut s.frame,
+                        cx,
+                        cy,
+                        12.2 + 1.6 * hot,
+                        theme::alpha_over(theme::SUCCESS, 0.22 * hot),
+                    );
+                }
+                render::fill_circle(&mut s.frame, cx, cy, 10.5, base);
+                render::draw_check_icon(&mut s.frame, cx, cy, [255, 255, 255, 255], 0.80);
+            }
+            _ => {
+                let base = theme::mix(theme::DANGER, theme::DANGER_BRIGHT, hot);
+                if hot > 0.01 {
+                    render::fill_circle(
+                        &mut s.frame,
+                        cx,
+                        cy,
+                        12.2 + 1.6 * hot,
+                        theme::alpha_over(theme::DANGER, 0.22 * hot),
+                    );
+                }
+                render::fill_circle(&mut s.frame, cx, cy, 10.5, base);
+                render::draw_cross_icon(&mut s.frame, cx, cy, [255, 255, 255, 255], 0.74);
+            }
         }
     }
 
     crate::overlay::present_pixmap(s.bar, &s.frame, &mut s.present);
+}
+
+/// Ease hover intensities towards the hovered button. Returns true on change.
+fn ease_hover(s: &mut ScrollSession, dt_ms: f32) -> bool {
+    let mut changed = false;
+    for i in 0..3 {
+        let target = if s.hover == Some(i) { 1.0 } else { 0.0 };
+        let cur = s.hover_amt[i];
+        if (cur - target).abs() > 0.002 {
+            let next = theme::approach(cur, target, dt_ms, 46.0);
+            s.hover_amt[i] = if (next - target).abs() < 0.004 { target } else { next };
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn auto_target_px_per_sec(s: &ScrollSession) -> f64 {
@@ -1548,6 +1647,11 @@ fn auto_pulse_tick(s: &mut ScrollSession) {
 }
 
 fn tick(s: &mut ScrollSession, decision: &mut Option<bool>) {
+    // Advance UI motion (hover fades, auto-scroll pulse).
+    let ui_now = Instant::now();
+    let dt_ms = ui_now.duration_since(s.ui_last).as_secs_f32() * 1000.0;
+    s.ui_last = ui_now;
+    let mut need_redraw = ease_hover(s, dt_ms) || s.auto_on;
     // Poll global key state: the control bar is WS_EX_NOACTIVATE so the target
     // app keeps keyboard focus; 0x8001 catches both held keys and quick taps.
     unsafe {
@@ -1617,7 +1721,7 @@ fn tick(s: &mut ScrollSession, decision: &mut Option<bool>) {
             if status != s.status || warn != s.warn {
                 s.status = status;
                 s.warn = warn;
-                redraw_bar(s);
+                need_redraw = true;
             }
         }
         Err(e) => {
@@ -1627,6 +1731,9 @@ fn tick(s: &mut ScrollSession, decision: &mut Option<bool>) {
                 *decision = Some(true);
             }
         }
+    }
+    if need_redraw {
+        redraw_bar(s);
     }
 }
 
@@ -1870,6 +1977,8 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             status: "滚动截图中 · 开始滚动页面".to_string(),
             warn: false,
             hover: None,
+            hover_amt: [0.0; 3],
+            ui_last: now,
             fails: 0,
             btn_auto,
             btn_finish,

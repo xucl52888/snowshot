@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::mem::zeroed;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use tiny_skia::Pixmap;
 
@@ -30,6 +31,7 @@ use crate::config::Config;
 use crate::geom::IRect;
 use crate::render;
 use crate::text;
+use crate::theme;
 
 pub struct OcrOutcome {
     pub text: String,
@@ -255,8 +257,14 @@ pub fn handle_selection(crop: Pixmap, hint_x: i32, hint_y: i32) {
 
 const OCR_CLASS: &str = "RustShotOcrWindow";
 const OCR_TITLE: &str = "RustShot OCR";
-const HEADER_H: i32 = 44;
+const HEADER_H: i32 = 52;
+/// Dark text-well colour as a GDI COLORREF (0x00BBGGRR) and its brush.
+const WELL_COLORREF: u32 = 0x0017_1211;
+const EDIT_TEXT_COLORREF: u32 = 0x00F2_ECEA;
+const EM_SETMARGINS: u32 = 0x00D3;
+const EM_SETBKGNDCOLOR: u32 = 0x044D;
 const EDIT_ID: usize = 101;
+const OCR_TIMER_ID: usize = 1;
 
 static OCR_NAME: OnceLock<Vec<u16>> = OnceLock::new();
 static OCR_CLASS_OK: OnceLock<bool> = OnceLock::new();
@@ -269,11 +277,14 @@ struct OcrWin {
     hwnd: HWND,
     edit: HWND,
     font: HFONT,
+    brush: HBRUSH,
     w: i32,
     h: i32,
     title: String,
     copied: bool,
     hover: Option<usize>,
+    hover_amt: [f32; 2],
+    ui_last: Instant,
     btn_copy: IRect,
     btn_close: IRect,
     frame: Pixmap,
@@ -328,122 +339,163 @@ fn work_area() -> IRect {
     IRect::new(0, 0, 1280, 720)
 }
 
-fn text_width(s: &str, px: f32) -> i32 {
-    text::rasterize_cached(s, px).map(|m| m.width).unwrap_or(40)
+fn text_width(s: &str, px: f32, weight: u32) -> i32 {
+    text::rasterize_cached_weight(s, px, weight)
+        .map(|m| m.width)
+        .unwrap_or(40)
 }
 
-fn draw_label(pix: &mut Pixmap, s: &str, px: f32, cx: i32, cy: i32, color: [u8; 4]) {
-    if let Some(mask) = text::rasterize_cached(s, px) {
+fn draw_label(pix: &mut Pixmap, s: &str, px: f32, weight: u32, cx: i32, cy: i32, color: [u8; 4]) {
+    if let Some(mask) = text::rasterize_cached_weight(s, px, weight) {
         let x = cx - mask.width / 2;
         let y = cy - mask.height / 2;
         render::blend_mask(pix, &mask, x, y, color);
     }
 }
 
-fn draw_clipped_label(
-    pix: &mut Pixmap,
-    s: &str,
-    px: f32,
-    x: i32,
-    cy: i32,
-    max_w: i32,
-    color: [u8; 4],
-) {
-    if let Some(mask) = text::rasterize_cached(s, px) {
-        let w = mask.width.min(max_w.max(0));
-        let h = mask.height;
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let mut alpha = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            alpha.extend_from_slice(&mask.alpha[(y * mask.width) as usize..(y * mask.width + w) as usize]);
-        }
-        let cut = text::TextMask {
-            width: w,
-            height: h,
-            alpha,
-        };
-        render::blend_mask(pix, &cut, x, cy - h / 2, color);
-    }
-}
-
 fn redraw(win: &mut OcrWin) {
     let (w, h) = (win.w, win.h);
-    render::fill_rect(&mut win.frame, 0.0, 0.0, w as f32, h as f32, [23, 24, 28, 255]);
-    // subtle separator under the header
-    render::fill_rect(&mut win.frame, 0.0, (HEADER_H - 1) as f32, w as f32, 1.0, [255, 255, 255, 26]);
+    let hw = w as f32;
+    // Header: soft vertical gradient with a hairline shadow separating the body.
+    render::fill_round_rect_gradient(
+        &mut win.frame,
+        0.0,
+        0.0,
+        hw,
+        HEADER_H as f32,
+        0.0,
+        [39, 41, 50, 255],
+        [27, 28, 35, 255],
+    );
+    render::fill_rect(&mut win.frame, 0.0, (HEADER_H - 2) as f32, hw, 2.0, [0, 0, 0, 80]);
+    // Body well behind the native EDIT (visible around its edges).
+    render::fill_rect(
+        &mut win.frame,
+        0.0,
+        (HEADER_H - 1) as f32,
+        hw,
+        (h - HEADER_H + 1) as f32,
+        theme::SURFACE_WELL,
+    );
 
-    // title
-    let title_color = if win.title.contains("未识别到文字") {
-        [255, 214, 90, 255]
-    } else {
-        [236, 237, 243, 255]
-    };
-    draw_clipped_label(
+    let warn = win.title.contains("未识别到文字");
+    let title_color = if warn { theme::WARNING } else { theme::TEXT_PRIMARY };
+    render::draw_text_clipped(
         &mut win.frame,
         &win.title,
-        13.0,
-        14,
+        13.5,
+        600,
+        18,
         HEADER_H / 2,
-        win.btn_copy.x - 14 - 8,
+        (win.btn_copy.x - 18 - 12).max(20),
         title_color,
     );
 
-    // copy button
-    let copy_hover = win.hover == Some(0);
-    let copy_bg = if win.copied {
-        [44, 150, 84, 255]
-    } else if copy_hover {
-        [70, 170, 255, 255]
+    // Primary action: accent gradient, brightens on hover, turns green once copied.
+    let hot = win.hover_amt[0].clamp(0.0, 1.0);
+    let r = &win.btn_copy;
+    if hot > 0.01 && !win.copied {
+        render::fill_round_rect(
+            &mut win.frame,
+            r.x as f32 - 1.5,
+            r.y as f32 + 1.0,
+            r.w as f32 + 3.0,
+            r.h as f32 + 2.0,
+            11.0,
+            theme::alpha_over(theme::ACCENT, 0.24 * hot),
+        );
+    }
+    let (top, bottom, ring) = if win.copied {
+        (
+            [72, 214, 110, 255],
+            [42, 176, 80, 255],
+            theme::alpha_over(theme::SUCCESS_BRIGHT, 0.55),
+        )
     } else {
-        [47, 155, 255, 255]
+        (
+            theme::mix([64, 150, 247, 255], [96, 176, 255, 255], hot),
+            theme::mix([42, 122, 228, 255], [60, 146, 247, 255], hot),
+            theme::alpha_over(theme::ACCENT, 0.42 + 0.25 * hot),
+        )
     };
-    render::fill_round_rect(
+    render::fill_round_rect_gradient(
         &mut win.frame,
-        win.btn_copy.x as f32,
-        win.btn_copy.y as f32,
-        win.btn_copy.w as f32,
-        win.btn_copy.h as f32,
-        7.0,
-        copy_bg,
+        r.x as f32,
+        r.y as f32,
+        r.w as f32,
+        r.h as f32,
+        9.0,
+        top,
+        bottom,
     );
-    let copy_label = if win.copied { "已复制" } else { "复制文本" };
+    render::stroke_round_rect(
+        &mut win.frame,
+        r.x as f32 + 0.5,
+        r.y as f32 + 0.5,
+        r.w as f32 - 1.0,
+        r.h as f32 - 1.0,
+        8.5,
+        1.0,
+        ring,
+    );
     draw_label(
         &mut win.frame,
-        copy_label,
+        if win.copied { "已复制" } else { "复制文本" },
         13.0,
-        win.btn_copy.x + win.btn_copy.w / 2,
-        win.btn_copy.y + win.btn_copy.h / 2,
+        600,
+        r.x + r.w / 2,
+        r.y + r.h / 2,
         [255, 255, 255, 255],
     );
 
-    // close button
-    let close_hover = win.hover == Some(1);
-    let close_bg = if close_hover {
-        [86, 90, 104, 255]
-    } else {
-        [54, 57, 68, 255]
-    };
+    // Secondary action: quiet ghost button with a hairline border.
+    let chot = win.hover_amt[1].clamp(0.0, 1.0);
+    let c = &win.btn_close;
     render::fill_round_rect(
         &mut win.frame,
-        win.btn_close.x as f32,
-        win.btn_close.y as f32,
-        win.btn_close.w as f32,
-        win.btn_close.h as f32,
-        7.0,
-        close_bg,
+        c.x as f32,
+        c.y as f32,
+        c.w as f32,
+        c.h as f32,
+        9.0,
+        [255, 255, 255, (16.0 + 26.0 * chot).round() as u8],
+    );
+    render::stroke_round_rect(
+        &mut win.frame,
+        c.x as f32 + 0.5,
+        c.y as f32 + 0.5,
+        c.w as f32 - 1.0,
+        c.h as f32 - 1.0,
+        8.5,
+        1.0,
+        [255, 255, 255, (28.0 + 36.0 * chot).round() as u8],
     );
     draw_label(
         &mut win.frame,
         "关闭",
         13.0,
-        win.btn_close.x + win.btn_close.w / 2,
-        win.btn_close.y + win.btn_close.h / 2,
-        [240, 240, 244, 255],
+        400,
+        c.x + c.w / 2,
+        c.y + c.h / 2,
+        theme::mix(theme::TEXT_PRIMARY, [255, 255, 255, 255], chot),
     );
 
     crate::overlay::present_pixmap(win.hwnd, &win.frame, &mut win.present);
+}
+
+/// Ease the two header-button hovers. Returns true when a redraw is needed.
+fn tick_hover(win: &mut OcrWin, dt_ms: f32) -> bool {
+    let mut changed = false;
+    for i in 0..2 {
+        let target = if win.hover == Some(i) { 1.0 } else { 0.0 };
+        let cur = win.hover_amt[i];
+        if (cur - target).abs() > 0.002 {
+            let next = theme::approach(cur, target, dt_ms, 45.0);
+            win.hover_amt[i] = if (next - target).abs() < 0.004 { target } else { next };
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn read_edit_text(edit: HWND) -> String {
@@ -478,9 +530,9 @@ pub fn show_result_window(text: &str, lang: &str, lines: usize, chars: usize, _h
         }
     }
 
-    let w = 560;
+    let w = 580;
     let body_lines = text.lines().count().max(1) as i32;
-    let body_h = (body_lines * 24 + 28).clamp(110, 460);
+    let body_h = (body_lines * 26 + 32).clamp(120, 480);
     let h = HEADER_H + body_h;
     let work = work_area();
     let x = work.x + (work.w - w) / 2;
@@ -492,10 +544,10 @@ pub fn show_result_window(text: &str, lang: &str, lines: usize, chars: usize, _h
         format!("OCR 识别结果 · {lines} 行 · {chars} 字 · {lang}")
     };
 
-    let close_w = text_width("关闭", 13.0) + 26;
-    let copy_w = text_width("复制文本", 13.0) + 26;
-    let btn_close = IRect::new(w - 10 - close_w, (HEADER_H - 28) / 2, close_w, 28);
-    let btn_copy = IRect::new(btn_close.x - 8 - copy_w, (HEADER_H - 28) / 2, copy_w, 28);
+    let close_w = text_width("关闭", 13.0, 400) + 30;
+    let copy_w = text_width("复制文本", 13.0, 600).max(text_width("已复制", 13.0, 600)) + 32;
+    let btn_close = IRect::new(w - 14 - close_w, (HEADER_H - 30) / 2, close_w, 30);
+    let btn_copy = IRect::new(btn_close.x - 10 - copy_w, (HEADER_H - 30) / 2, copy_w, 30);
 
     let Some(frame) = Pixmap::new(w as u32, h as u32) else {
         return;
@@ -523,7 +575,7 @@ pub fn show_result_window(text: &str, lang: &str, lines: usize, chars: usize, _h
         return;
     }
 
-    let (edit, font) = unsafe {
+    let (edit, font, brush) = unsafe {
         let hinstance = GetModuleHandleW(null_mut());
         let edit_cls = wide("EDIT");
         let style: u32 = WS_CHILD
@@ -553,7 +605,7 @@ pub fn show_result_window(text: &str, lang: &str, lines: usize, chars: usize, _h
         }
         let face = wide("Microsoft YaHei UI");
         let font = CreateFontW(
-            -15,
+            -16,
             0,
             0,
             0,
@@ -571,23 +623,30 @@ pub fn show_result_window(text: &str, lang: &str, lines: usize, chars: usize, _h
         if !font.is_null() {
             SendMessageW(e, WM_SETFONT, font as usize, 1);
         }
+        // Dark well + comfortable text margins so the body matches the header.
+        SendMessageW(e, EM_SETBKGNDCOLOR, 0, WELL_COLORREF as isize);
+        SendMessageW(e, EM_SETMARGINS, 3, (18 | (20 << 16)) as isize);
         let prev = SetWindowLongPtrW(e, GWLP_WNDPROC, edit_wndproc as *const () as usize as isize);
         SetWindowLongPtrW(e, GWLP_USERDATA, prev);
         // Plain EDIT controls need CRLF to show line breaks.
         let wtxt = wide(&text.replace('\n', "\r\n"));
         SetWindowTextW(e, wtxt.as_ptr());
-        (e, font)
+        let brush = CreateSolidBrush(WELL_COLORREF);
+        (e, font, brush)
     };
 
     let win = OcrWin {
         hwnd,
         edit,
         font,
+        brush,
         w,
         h,
         title,
         copied: false,
         hover: None,
+        hover_amt: [0.0; 2],
+        ui_last: Instant::now(),
         btn_copy,
         btn_close,
         frame,
@@ -601,6 +660,7 @@ pub fn show_result_window(text: &str, lang: &str, lines: usize, chars: usize, _h
         SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
         SetForegroundWindow(hwnd);
         SetFocus(edit);
+        SetTimer(hwnd, OCR_TIMER_ID, 16, None);
     }
     OCR_UI.with(|c| {
         if let Some(win) = c.borrow_mut().as_mut() {
@@ -641,12 +701,28 @@ unsafe extern "system" fn ocr_wndproc(
     if msg == WM_ERASEBKGND {
         return 1;
     }
+    if msg == WM_CTLCOLOREDIT {
+        let hdc = wparam as HDC;
+        SetTextColor(hdc, EDIT_TEXT_COLORREF);
+        SetBkColor(hdc, WELL_COLORREF);
+        let brush = OCR_UI.with(|c| c.borrow().as_ref().map(|w| w.brush).unwrap_or(null_mut()));
+        if !brush.is_null() {
+            return brush as LRESULT;
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     if msg == WM_DESTROY {
+        unsafe {
+            KillTimer(hwnd, OCR_TIMER_ID);
+        }
         OCR_UI.with(|c| {
             if let Ok(mut b) = c.try_borrow_mut() {
                 if let Some(w) = b.take() {
                     if !w.font.is_null() {
                         DeleteObject(w.font as HGDIOBJ);
+                    }
+                    if !w.brush.is_null() {
+                        DeleteObject(w.brush as HGDIOBJ);
                     }
                 }
             }
@@ -670,6 +746,16 @@ unsafe extern "system" fn ocr_wndproc(
                 BeginPaint(hwnd, &mut ps);
                 redraw(win);
                 EndPaint(hwnd, &ps);
+            }
+            WM_TIMER => {
+                if wparam == OCR_TIMER_ID {
+                    let now = Instant::now();
+                    let dt = now.duration_since(win.ui_last).as_secs_f32() * 1000.0;
+                    win.ui_last = now;
+                    if tick_hover(win, dt) {
+                        redraw(win);
+                    }
+                }
             }
             WM_MOUSEMOVE => {
                 let (x, y) = cursor_pos(lparam);

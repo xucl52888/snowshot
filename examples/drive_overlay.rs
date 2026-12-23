@@ -7,6 +7,7 @@
 //!   rect | line | arrow | pen | highlight | mosaic   pick tool, drag a sample shape
 //!   tool:<0..10>                                     click a toolbar tool button
 //!   click:x,y                                        left click inside the overlay
+//!   move:x,y                                         hover mouse over a point
 //!   drag:x0,y0,x1,y1                                 left drag
 //!   number:x,y                                        place a step number
 //!   erase:x0,y0,x1,y1                                eraser drag
@@ -37,18 +38,18 @@ const MK_LBUTTON: usize = 0x0001;
 
 // Must match render.rs toolbar geometry.
 const TB_BTN: i32 = 36;
-const TB_PAD: i32 = 6;
-const TB_H: i32 = 44;
-const TB_GAP: i32 = 9;
-const TB_COLOR_W: i32 = 28;
+const TB_PAD: i32 = 8;
+const TB_H: i32 = 48;
+const TB_GAP: i32 = 15;
+const TB_COLOR_W: i32 = 30;
 const N_TOOLS: i32 = 11;
 const N_COLORS: i32 = 6;
 const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + N_COLORS * TB_COLOR_W + TB_GAP + 3 * TB_BTN
     + TB_GAP
     + 6 * TB_BTN
     + TB_PAD * 2;
-const PANEL_W: i32 = 4 * 42 + 10;
-const PANEL_H: i32 = 40;
+const PANEL_W: i32 = 4 * 42 + 12;
+const PANEL_H: i32 = 44;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -171,10 +172,19 @@ fn main() {
         drag(h, x0, y0, x1, y1);
         println!("selection ({x0},{y0})->({x1},{y1})");
 
-        let pill_x = (x0 + x1) / 2 - PILL_W / 2;
-        let mut pill_y = y1 + 10;
+        let mut pill_x = (x0 + x1) / 2 - PILL_W / 2;
+        let mut pill_y = y1 + 12;
         if pill_y + TB_H > 1080 {
-            pill_y = y0 - 10 - TB_H;
+            pill_y = y0 - 12 - TB_H;
+        }
+        if pill_x + PILL_W > 1914 {
+            pill_x = 1914 - PILL_W;
+        }
+        if pill_x < 6 {
+            pill_x = 6;
+        }
+        if pill_y < 6 {
+            pill_y = 6;
         }
         let lay = Layout { pill_x, pill_y };
 
@@ -229,6 +239,11 @@ fn main() {
                 "click" => {
                     let (x, y) = parse_pair(arg.unwrap());
                     click(h, x, y);
+                }
+                "move" => {
+                    let (x, y) = parse_pair(arg.unwrap());
+                    PostMessageW(h, WM_MOUSEMOVE, 0, lp(x, y));
+                    sleep(Duration::from_millis(60));
                 }
                 "drag" => {
                     let (a, b, c, d) = parse_quad(arg.unwrap());

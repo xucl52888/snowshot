@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::capture;
 use crate::geom::IRect;
 use crate::render;
-use crate::text;
+use crate::theme;
 
 pub const DEFAULT_FPS: u32 = 20;
 pub const MIN_FPS: u32 = 5;
@@ -42,7 +42,7 @@ const BAR_W: i32 = 480;
 const BAR_H: i32 = 44;
 const EDGE: i32 = 4;
 const TIMER_ID: usize = 1;
-const TICK_MS: u32 = 100;
+const TICK_MS: u32 = 50;
 
 const BAR_CLASS: &str = "RustShotRecordBar";
 const EDGE_CLASS: &str = "RustShotRecordEdge";
@@ -589,6 +589,8 @@ struct RecordSession {
     stopping: bool,
     tick: u64,
     hover: Option<usize>,
+    hover_amt: [f32; 3],
+    ui_last: Instant,
     frame: Pixmap,
     present: Vec<u8>,
     btn_pause: IRect,
@@ -623,102 +625,224 @@ fn active_ms(s: &RecordSession) -> u64 {
 
 fn redraw_bar(s: &mut RecordSession) {
     let (bw, bh) = (BAR_W as f32, BAR_H as f32);
-    render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, [23, 24, 28, 255]);
-    render::fill_rect(&mut s.frame, 0.0, bh - 2.0, bw, 2.0, [235, 70, 60, 110]);
-    render::stroke_round_rect(&mut s.frame, 0.5, 0.5, bw - 1.0, bh - 1.0, 9.0, 1.0, [255, 255, 255, 40]);
-
-    // status dot: blinking red while recording, amber when paused / saving
-    let dot = if s.stopping {
-        [236, 237, 243, 200]
+    // Opaque base so the (non-transparent) window corners never go black.
+    render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, [22, 23, 29, 255]);
+    // Frosted dark bar: lighter top edge, deeper bottom, hairline border.
+    render::fill_round_rect_gradient(
+        &mut s.frame,
+        0.0,
+        0.0,
+        bw,
+        bh,
+        10.0,
+        [38, 40, 50, 255],
+        [22, 23, 29, 255],
+    );
+    // Recording underline: red while capturing, amber while paused.
+    let underline = if s.stopping {
+        [255, 255, 255, 0]
     } else if s.paused {
-        [255, 204, 0, 255]
-    } else if (s.tick / 5) % 2 == 0 {
-        [235, 70, 60, 255]
+        theme::alpha_over(theme::WARNING, 0.55)
     } else {
-        [235, 70, 60, 110]
+        theme::alpha_over(theme::DANGER, 0.62)
     };
-    render::fill_round_rect(&mut s.frame, 14.0, 18.0, 8.0, 8.0, 4.0, dot);
+    if underline[3] > 0 {
+        render::fill_round_rect(&mut s.frame, 14.0, bh - 2.8, bw - 28.0, 1.6, 0.8, underline);
+    }
+    render::stroke_round_rect(
+        &mut s.frame,
+        1.0,
+        1.0,
+        bw - 2.0,
+        bh - 2.0,
+        9.0,
+        1.0,
+        [255, 255, 255, 20],
+    );
+    render::stroke_round_rect(
+        &mut s.frame,
+        0.5,
+        0.5,
+        bw - 1.0,
+        bh - 1.0,
+        9.5,
+        1.0,
+        [255, 255, 255, 44],
+    );
 
     let elapsed = active_ms(s);
-    let (status, color) = if s.stopping {
-        (format!("正在保存…  {}", fmt_elapsed(elapsed)), [170, 172, 182, 255])
+    // Status dot: smoothly breathing red while recording, amber when paused,
+    // muted while saving.
+    if s.stopping {
+        render::fill_circle(&mut s.frame, 18.0, 22.0, 4.0, theme::TEXT_MUTED);
+    } else if s.paused {
+        render::fill_circle(&mut s.frame, 18.0, 22.0, 4.0, theme::WARNING);
+    } else {
+        let g = theme::pulse(elapsed as f32, 1200.0);
+        render::fill_circle(
+            &mut s.frame,
+            18.0,
+            22.0,
+            5.4 + 3.6 * g,
+            theme::alpha_over(theme::DANGER, 0.24 * (1.0 - 0.55 * g)),
+        );
+        render::fill_circle(
+            &mut s.frame,
+            18.0,
+            22.0,
+            4.0,
+            theme::mix(theme::DANGER, theme::DANGER_BRIGHT, g * 0.8),
+        );
+    }
+
+    // Typography: quiet label + semibold value.
+    let (label, value, value_color) = if s.stopping {
+        (
+            "正在保存…".to_string(),
+            fmt_elapsed(elapsed),
+            theme::TEXT_MUTED,
+        )
     } else if s.paused {
         (
-            format!("已暂停  {} · 按 ▶ 继续", fmt_elapsed(elapsed)),
-            [255, 214, 90, 255],
+            "已暂停 · 按 ▶ 继续".to_string(),
+            fmt_elapsed(elapsed),
+            theme::WARNING,
         )
     } else if s.max_secs > 0 {
         (
+            "录制中".to_string(),
             format!(
-                "录制中  {} / {}",
+                "{} / {}",
                 fmt_elapsed(elapsed),
                 fmt_elapsed(s.max_secs as u64 * 1000)
             ),
-            [236, 237, 243, 255],
+            theme::TEXT_PRIMARY,
         )
     } else {
-        (format!("录制中  {}", fmt_elapsed(elapsed)), [236, 237, 243, 255])
+        ("录制中".to_string(), fmt_elapsed(elapsed), theme::TEXT_PRIMARY)
     };
-
-    if let Some(mask) = text::rasterize_cached(&status, 13.0) {
-        let max_w = (s.btn_pause.x - 30 - 8).max(20);
-        let nw = mask.width.min(max_w);
-        if nw > 0 {
-            let h = mask.height;
-            let mut alpha = Vec::with_capacity((nw * h) as usize);
-            for y in 0..h {
-                alpha.extend_from_slice(
-                    &mask.alpha[(y * mask.width) as usize..(y * mask.width + nw) as usize],
-                );
-            }
-            let m = text::TextMask {
-                width: nw,
-                height: h,
-                alpha,
-            };
-            let ty = ((BAR_H - h) / 2).max(2);
-            render::blend_mask(&mut s.frame, &m, 30, ty, color);
-        }
+    let limit = (s.btn_pause.x - 32 - 10).max(20);
+    let lw = render::draw_text_clipped(
+        &mut s.frame,
+        &label,
+        13.0,
+        400,
+        32,
+        22,
+        limit,
+        theme::TEXT_SECONDARY,
+    );
+    if lw > 0 {
+        render::draw_text_clipped(
+            &mut s.frame,
+            &value,
+            13.5,
+            600,
+            32 + lw + 8,
+            22,
+            (limit - lw - 8).max(0),
+            value_color,
+        );
     }
 
-    // buttons: pause/resume, finish, cancel
+    // Buttons: pause/resume (0), finish (1), cancel (2).
     for idx in 0..3usize {
         let rect = match idx {
             0 => s.btn_pause,
             1 => s.btn_finish,
             _ => s.btn_cancel,
         };
-        let hovered = s.hover == Some(idx);
-        let bg = if hovered {
-            [255, 255, 255, 34]
-        } else {
-            [255, 255, 255, 12]
-        };
-        render::fill_round_rect(
-            &mut s.frame,
-            rect.x as f32 + 1.0,
-            rect.y as f32 + 1.0,
-            rect.w as f32 - 2.0,
-            rect.h as f32 - 2.0,
-            8.0,
-            bg,
-        );
+        let hot = s.hover_amt[idx].clamp(0.0, 1.0);
         let cx = rect.x as f32 + rect.w as f32 / 2.0;
         let cy = rect.y as f32 + rect.h as f32 / 2.0;
         match idx {
             0 => {
+                let fill_a = (14.0 + 24.0 * hot).round() as u8;
+                let border_a = (26.0 + 40.0 * hot).round() as u8;
+                render::fill_round_rect(
+                    &mut s.frame,
+                    rect.x as f32 + 1.0,
+                    rect.y as f32 + 1.0,
+                    rect.w as f32 - 2.0,
+                    rect.h as f32 - 2.0,
+                    10.0,
+                    [255, 255, 255, fill_a],
+                );
+                render::stroke_round_rect(
+                    &mut s.frame,
+                    rect.x as f32 + 1.5,
+                    rect.y as f32 + 1.5,
+                    rect.w as f32 - 3.0,
+                    rect.h as f32 - 3.0,
+                    9.5,
+                    1.0,
+                    [255, 255, 255, border_a],
+                );
                 if s.paused {
-                    render::draw_play_icon(&mut s.frame, cx + 1.0, cy, [236, 237, 243, 255], 0.92);
+                    render::draw_play_icon(
+                        &mut s.frame,
+                        cx + 1.0,
+                        cy,
+                        theme::mix(theme::ACCENT, theme::ACCENT_BRIGHT, hot),
+                        0.86,
+                    );
                 } else {
-                    render::draw_pause_icon(&mut s.frame, cx, cy, [236, 237, 243, 255], 0.92);
+                    render::draw_pause_icon(
+                        &mut s.frame,
+                        cx,
+                        cy,
+                        theme::mix(theme::TEXT_PRIMARY, [255, 255, 255, 255], hot),
+                        0.86,
+                    );
                 }
             }
-            1 => render::draw_check_icon(&mut s.frame, cx, cy, [52, 199, 89, 255], 0.92),
-            _ => render::draw_cross_icon(&mut s.frame, cx, cy, [255, 110, 100, 255], 0.92),
+            1 => {
+                let base = theme::mix(theme::SUCCESS, theme::SUCCESS_BRIGHT, hot);
+                if hot > 0.01 {
+                    render::fill_circle(
+                        &mut s.frame,
+                        cx,
+                        cy,
+                        12.2 + 1.6 * hot,
+                        theme::alpha_over(theme::SUCCESS, 0.22 * hot),
+                    );
+                }
+                render::fill_circle(&mut s.frame, cx, cy, 10.5, base);
+                render::draw_check_icon(&mut s.frame, cx, cy, [255, 255, 255, 255], 0.80);
+            }
+            _ => {
+                let base = theme::mix(theme::DANGER, theme::DANGER_BRIGHT, hot);
+                if hot > 0.01 {
+                    render::fill_circle(
+                        &mut s.frame,
+                        cx,
+                        cy,
+                        12.2 + 1.6 * hot,
+                        theme::alpha_over(theme::DANGER, 0.22 * hot),
+                    );
+                }
+                render::fill_circle(&mut s.frame, cx, cy, 10.5, base);
+                render::draw_cross_icon(&mut s.frame, cx, cy, [255, 255, 255, 255], 0.74);
+            }
         }
     }
 
     crate::overlay::present_pixmap(s.bar, &s.frame, &mut s.present);
+}
+
+/// Ease hover intensities towards the hovered button. Returns true on change.
+fn ease_hover(s: &mut RecordSession, dt_ms: f32) -> bool {
+    let mut changed = false;
+    for i in 0..3 {
+        let target = if s.hover == Some(i) { 1.0 } else { 0.0 };
+        let cur = s.hover_amt[i];
+        if (cur - target).abs() > 0.002 {
+            let next = theme::approach(cur, target, dt_ms, 46.0);
+            s.hover_amt[i] = if (next - target).abs() < 0.004 { target } else { next };
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn request_finish(s: &mut RecordSession) {
@@ -755,6 +879,10 @@ fn toggle_pause(s: &mut RecordSession) {
 
 fn on_tick(s: &mut RecordSession, done: &mut Option<WorkerResult>) -> bool {
     s.tick += 1;
+    let ui_now = Instant::now();
+    let dt_ms = ui_now.duration_since(s.ui_last).as_secs_f32() * 1000.0;
+    s.ui_last = ui_now;
+    ease_hover(s, dt_ms);
     if !s.stopping {
         unsafe {
             if (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8001) != 0 {
@@ -1062,6 +1190,8 @@ pub fn start(region: IRect) {
             stopping: false,
             tick: 0,
             hover: None,
+            hover_amt: [0.0; 3],
+            ui_last: Instant::now(),
             frame,
             present: Vec::new(),
             btn_pause,

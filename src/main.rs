@@ -33,6 +33,7 @@ mod record;
 mod render;
 mod scroll;
 mod text;
+mod theme;
 
 use std::cell::Cell;
 use std::fs::OpenOptions;
