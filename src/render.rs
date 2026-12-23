@@ -2,6 +2,7 @@
 //! chrome, toolbar and its vector icons.
 
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, IntRect, LineCap, LineJoin,
@@ -37,6 +38,73 @@ pub fn fill_rect(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]
     }
     if let Some(r) = frect(x, y, w, h) {
         pix.fill_rect(r, &solid(rgba), Transform::identity(), None);
+    }
+}
+
+/// Dim everything outside `sel` with a uniform black veil. The frame is an
+/// opaque premultiplied RGBA pixmap, so blending black at alpha `a` reduces to
+/// scaling R/G/B by `(255 - a) / 255`: exact integer approximation
+/// `round(v * keep / 255) ≈ ((v * keep + 128) * 257) >> 16`, SSE2-vectorised.
+pub fn dim_outside(pix: &mut Pixmap, sel: &IRect, alpha: u8) {
+    let sw = pix.width() as i32;
+    let sh = pix.height() as i32;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    let keep = (255u32).saturating_sub(alpha as u32) as u16;
+    let stride = sw as usize * 4;
+    let y0 = sel.y.clamp(0, sh) as usize;
+    let y1 = sel.bottom().clamp(0, sh) as usize;
+    let x0 = sel.x.clamp(0, sw) as usize * 4;
+    let x1 = sel.right().clamp(0, sw) as usize * 4;
+    let data = pix.data_mut();
+    for y in 0..y0 {
+        dim_row(&mut data[y * stride..(y + 1) * stride], keep);
+    }
+    for y in y1..sh as usize {
+        dim_row(&mut data[y * stride..(y + 1) * stride], keep);
+    }
+    for y in y0..y1 {
+        let row = &mut data[y * stride..(y + 1) * stride];
+        if x0 > 0 {
+            dim_row(&mut row[..x0], keep);
+        }
+        if x1 < stride {
+            dim_row(&mut row[x1..], keep);
+        }
+    }
+}
+
+fn dim_row(row: &mut [u8], keep: u16) {
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let vk = _mm_set1_epi16(keep as i16);
+        let vround = _mm_set1_epi16(128);
+        let v257 = _mm_set1_epi16(0x0101);
+        let alpha_mask = _mm_setr_epi8(0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1);
+        let ptr = row.as_mut_ptr();
+        while i + 16 <= row.len() {
+            let p = ptr.add(i);
+            let x = _mm_loadu_si128(p as *const __m128i);
+            let lo = _mm_cvtepu8_epi16(x);
+            let hi = _mm_cvtepu8_epi16(_mm_srli_si128(x, 8));
+            let mlo = _mm_mulhi_epu16(_mm_add_epi16(_mm_mullo_epi16(lo, vk), vround), v257);
+            let mhi = _mm_mulhi_epu16(_mm_add_epi16(_mm_mullo_epi16(hi, vk), vround), v257);
+            let packed = _mm_packus_epi16(mlo, mhi);
+            _mm_storeu_si128(p as *mut __m128i, _mm_or_si128(packed, alpha_mask));
+            i += 16;
+        }
+    }
+    let k = keep as u32;
+    while i + 4 <= row.len() {
+        let px = &mut row[i..i + 4];
+        px[0] = ((px[0] as u32 * k + 128) * 257 >> 16).min(255) as u8;
+        px[1] = ((px[1] as u32 * k + 128) * 257 >> 16).min(255) as u8;
+        px[2] = ((px[2] as u32 * k + 128) * 257 >> 16).min(255) as u8;
+        px[3] = 255;
+        i += 4;
     }
 }
 
@@ -217,6 +285,223 @@ pub fn stroke_circle(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, rgb
 pub fn copy_pixmap(dst: &mut Pixmap, src: &Pixmap) {
     let len = dst.data().len().min(src.data().len());
     dst.data_mut()[..len].copy_from_slice(&src.data()[..len]);
+}
+
+/// Copy a clipped rectangle `rect` from `src` into `dst` (same dimensions).
+pub fn copy_rect(dst: &mut Pixmap, src: &Pixmap, rect: &IRect) {
+    let w = dst.width() as i32;
+    let h = dst.height() as i32;
+    let x0 = rect.x.clamp(0, w) as usize;
+    let x1 = rect.right().clamp(0, w) as usize;
+    let y0 = rect.y.clamp(0, h) as usize;
+    let y1 = rect.bottom().clamp(0, h) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = w as usize * 4;
+    let a = x0 * 4;
+    let b = x1 * 4;
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    for y in y0..y1 {
+        let off = y * stride;
+        dst_data[off + a..off + b].copy_from_slice(&src_data[off + a..off + b]);
+    }
+}
+
+/// Conservative axis-aligned bounds of a shape (for dirty-rect tracking).
+pub fn shape_bounds(shape: &Shape) -> IRect {
+    let pad = shape.width.max(1.0) * 0.5 + 2.0;
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let mut add = |x: f32, y: f32, ex: f32, ey: f32| {
+        x0 = x0.min(x - ex);
+        y0 = y0.min(y - ey);
+        x1 = x1.max(x + ex);
+        y1 = y1.max(y + ey);
+    };
+    match &shape.kind {
+        ShapeKind::Rect { x0: a, y0: b, x1: c, y1: d }
+        | ShapeKind::Ellipse { x0: a, y0: b, x1: c, y1: d } => {
+            let (l, t) = (a.min(*c), b.min(*d));
+            let (r, btm) = (a.max(*c), b.max(*d));
+            return IRect::new(
+                (l - pad).floor() as i32,
+                (t - pad).floor() as i32,
+                (r - l + pad * 2.0).ceil() as i32,
+                (btm - t + pad * 2.0).ceil() as i32,
+            );
+        }
+        ShapeKind::Line { x0: a, y0: b, x1: c, y1: d }
+        | ShapeKind::Arrow { x0: a, y0: b, x1: c, y1: d } => {
+            add(*a, *b, pad + 6.0, pad + 6.0);
+            add(*c, *d, pad + 6.0, pad + 6.0);
+        }
+        ShapeKind::Pen { points } => {
+            let p = shape.width * 0.5 + 2.0;
+            for &(x, y) in points {
+                add(x, y, p, p);
+            }
+        }
+        ShapeKind::Highlight { points } => {
+            let p = highlight_width(shape.width) * 0.5 + 2.0;
+            for &(x, y) in points {
+                add(x, y, p, p);
+            }
+        }
+        ShapeKind::Mosaic { points } => {
+            let p = shape.width * 0.5 + shape.style.mosaic_block() as f32 + 2.0;
+            for &(x, y) in points {
+                add(x, y, p, p);
+            }
+        }
+        ShapeKind::Text { x, y, text, px } => {
+            let (w, h) = text::rasterize_cached_weight(text, *px, shape.style.text_weight())
+                .map(|m| (m.width as f32, m.height as f32))
+                .unwrap_or((80.0, *px + 6.0));
+            return IRect::new(
+                (*x - 2.0).floor() as i32,
+                (*y - 2.0).floor() as i32,
+                (w + 4.0).ceil() as i32,
+                (h + 4.0).ceil() as i32,
+            );
+        }
+        ShapeKind::Number { x, y, .. } => {
+            let r = NUMBER_RADIUS * shape.style.number_scale() + 3.0;
+            return IRect::new((x - r).floor() as i32, (y - r).floor() as i32, (r * 2.0).ceil() as i32, (r * 2.0).ceil() as i32);
+        }
+    }
+    if x0 > x1 || y0 > y1 {
+        return IRect::new(0, 0, 0, 0);
+    }
+    IRect::new(
+        x0.floor() as i32,
+        y0.floor() as i32,
+        (x1 - x0).ceil() as i32,
+        (y1 - y0).ceil() as i32,
+    )
+}
+
+/// Bounding box of all visible shapes (committed + live + the one being drawn).
+pub fn shapes_bounds(shapes: &[Shape], active: Option<&Shape>) -> Option<IRect> {
+    let mut acc: Option<IRect> = None;
+    for sh in shapes.iter().chain(active) {
+        let b = shape_bounds(sh);
+        if b.w <= 0 || b.h <= 0 {
+            continue;
+        }
+        acc = Some(match acc {
+            None => b,
+            Some(a) => {
+                let x0 = a.x.min(b.x);
+                let y0 = a.y.min(b.y);
+                let x1 = a.right().max(b.right());
+                let y1 = a.bottom().max(b.bottom());
+                IRect::new(x0, y0, x1 - x0, y1 - y0)
+            }
+        });
+    }
+    acc
+}
+
+fn hash_f32<H: Hasher>(h: &mut H, v: f32) {
+    v.to_bits().hash(h);
+}
+
+fn hash_shape<H: Hasher>(h: &mut H, s: &Shape) {
+    s.color.hash(h);
+    hash_f32(h, s.width);
+    let st = &s.style;
+    (
+        st.fill,
+        st.round,
+        st.dashed,
+        st.arrow_head,
+        st.cap,
+        st.opacity,
+        st.strength,
+        st.number_size,
+        st.text_size,
+        st.bold,
+    )
+        .hash(h);
+    match &s.kind {
+        ShapeKind::Rect { x0, y0, x1, y1 } => {
+            0u8.hash(h);
+            for v in [x0, y0, x1, y1] {
+                hash_f32(h, *v);
+            }
+        }
+        ShapeKind::Ellipse { x0, y0, x1, y1 } => {
+            1u8.hash(h);
+            for v in [x0, y0, x1, y1] {
+                hash_f32(h, *v);
+            }
+        }
+        ShapeKind::Line { x0, y0, x1, y1 } => {
+            2u8.hash(h);
+            for v in [x0, y0, x1, y1] {
+                hash_f32(h, *v);
+            }
+        }
+        ShapeKind::Arrow { x0, y0, x1, y1 } => {
+            3u8.hash(h);
+            for v in [x0, y0, x1, y1] {
+                hash_f32(h, *v);
+            }
+        }
+        ShapeKind::Pen { points } => {
+            4u8.hash(h);
+            points.len().hash(h);
+            for p in points {
+                hash_f32(h, p.0);
+                hash_f32(h, p.1);
+            }
+        }
+        ShapeKind::Highlight { points } => {
+            5u8.hash(h);
+            points.len().hash(h);
+            for p in points {
+                hash_f32(h, p.0);
+                hash_f32(h, p.1);
+            }
+        }
+        ShapeKind::Mosaic { points } => {
+            6u8.hash(h);
+            points.len().hash(h);
+            for p in points {
+                hash_f32(h, p.0);
+                hash_f32(h, p.1);
+            }
+        }
+        ShapeKind::Text { x, y, text, px } => {
+            7u8.hash(h);
+            hash_f32(h, *x);
+            hash_f32(h, *y);
+            hash_f32(h, *px);
+            text.hash(h);
+        }
+        ShapeKind::Number { x, y, n } => {
+            8u8.hash(h);
+            hash_f32(h, *x);
+            hash_f32(h, *y);
+            n.hash(h);
+        }
+    }
+}
+
+/// Hash visible shapes for the overlay's stage cache key.
+pub fn hash_shapes<H: Hasher>(h: &mut H, shapes: &[Shape], active: Option<&Shape>) {
+    shapes.len().hash(h);
+    for sh in shapes {
+        hash_shape(h, sh);
+    }
+    match active {
+        Some(sh) => {
+            1u8.hash(h);
+            hash_shape(h, sh);
+        }
+        None => 0u8.hash(h),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -757,25 +1042,7 @@ const HANDLE_SIZE: f32 = 9.0;
 pub fn draw_selection_chrome(pix: &mut Pixmap, sel: &IRect, show_handles: bool) {
     let sw = pix.width() as i32;
     let sh = pix.height() as i32;
-    if sel.y > 0 {
-        fill_rect(pix, 0.0, 0.0, sw as f32, sel.y as f32, DIM);
-    }
-    if sel.bottom() < sh {
-        fill_rect(pix, 0.0, sel.bottom() as f32, sw as f32, (sh - sel.bottom()) as f32, DIM);
-    }
-    if sel.x > 0 {
-        fill_rect(pix, 0.0, sel.y as f32, sel.x as f32, sel.h as f32, DIM);
-    }
-    if sel.right() < sw {
-        fill_rect(
-            pix,
-            sel.right() as f32,
-            sel.y as f32,
-            (sw - sel.right()) as f32,
-            sel.h as f32,
-            DIM,
-        );
-    }
+    dim_outside(pix, sel, DIM[3]);
 
     let (fx, fy, fw, fh) = (sel.x as f32, sel.y as f32, sel.w as f32, sel.h as f32);
     // Frame: dark contact line outside, crisp accent stroke on top.
@@ -1897,14 +2164,111 @@ pub fn scale_pixmap(src: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
 }
 
 /// Convert a pixmap to a top-down BGRA byte buffer for GDI presentation.
+/// Swaps R/B bytes and forces alpha to 255 (vectorised with AVX2 / SSE2).
 pub fn to_bgra(pix: &Pixmap, buf: &mut Vec<u8>) {
     let data = pix.data();
-    buf.resize(data.len(), 0);
-    for (dst, src) in buf.chunks_exact_mut(4).zip(data.chunks_exact(4)) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = 255;
+    let len = data.len();
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+    swap_rb(&data[..len], &mut buf[..len]);
+}
+
+/// Convert only `rect` of `pix` into a tightly packed BGRA buffer
+/// (`rect.w * rect.h * 4` bytes, top-down) for dirty-rectangle presents.
+/// Returns the clipped `(x, y, w, h)` actually converted.
+pub fn to_bgra_rect_packed(pix: &Pixmap, buf: &mut Vec<u8>, rect: &IRect) -> (i32, i32, i32, i32) {
+    let w = pix.width() as i32;
+    let h = pix.height() as i32;
+    let x0 = rect.x.clamp(0, w);
+    let x1 = rect.right().clamp(0, w);
+    let y0 = rect.y.clamp(0, h);
+    let y1 = rect.bottom().clamp(0, h);
+    if x0 >= x1 || y0 >= y1 {
+        return (0, 0, 0, 0);
+    }
+    let rw = (x1 - x0) as usize;
+    let rh = (y1 - y0) as usize;
+    let need = rw * rh * 4;
+    buf.resize(need, 0);
+    let src_stride = w as usize * 4;
+    let a = x0 as usize * 4;
+    let b = x1 as usize * 4;
+    let dst_stride = rw * 4;
+    let src = pix.data();
+    for row in 0..rh {
+        let sy = y0 as usize + row;
+        swap_rb(
+            &src[sy * src_stride + a..sy * src_stride + b],
+            &mut buf[row * dst_stride..(row + 1) * dst_stride],
+        );
+    }
+    (x0, y0, rw as i32, rh as i32)
+}
+
+/// R/B swap + opaque alpha for a byte span whose length is a multiple of 4.
+fn swap_rb(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    debug_assert_eq!(src.len() % 4, 0);
+    let n = src.len();
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 32 && is_x86_feature_detected!("avx2") {
+            unsafe {
+                swap_rb_avx2(src, dst);
+            }
+            i = n & !31;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        if i + 16 <= n {
+            let g_mask = _mm_set1_epi32(0x0000_FF00u32 as i32);
+            let low = _mm_set1_epi32(0x0000_00FFu32 as i32);
+            let alpha = _mm_set1_epi32(0xFF00_0000u32 as i32);
+            let sp = src.as_ptr();
+            let dp = dst.as_mut_ptr();
+            while i + 16 <= n {
+                let v = _mm_loadu_si128(sp.add(i) as *const __m128i);
+                let g = _mm_and_si128(v, g_mask);
+                let r = _mm_slli_epi32(_mm_and_si128(v, low), 16);
+                let b = _mm_and_si128(_mm_srli_epi32(v, 16), low);
+                let out = _mm_or_si128(_mm_or_si128(g, r), _mm_or_si128(b, alpha));
+                _mm_storeu_si128(dp.add(i) as *mut __m128i, out);
+                i += 16;
+            }
+        }
+    }
+    while i + 4 <= n {
+        dst[i] = src[i + 2];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i];
+        dst[i + 3] = 255;
+        i += 4;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn swap_rb_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let shuffle = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8,
+        11, 14, 13, 12, 15,
+    );
+    let alpha = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let v = _mm256_loadu_si256(sp.add(i) as *const __m256i);
+        let swapped = _mm256_shuffle_epi8(v, shuffle);
+        _mm256_storeu_si256(dp.add(i) as *mut __m256i, _mm256_or_si256(swapped, alpha));
+        i += 32;
     }
 }
 
@@ -2058,6 +2422,39 @@ mod tests {
     }
 
     #[test]
+    fn to_bgra_and_rect_match_scalar() {
+        let (w, h) = (13u32, 7u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = (i * 3 % 256) as u8;
+            px[1] = (i * 5 % 256) as u8;
+            px[2] = (i * 7 % 256) as u8;
+            px[3] = 200; // opaque frame ignored -> forced 255
+        }
+        let pix = pixmap_from_rgba(&rgba, w, h).unwrap();
+        let mut buf = Vec::new();
+        to_bgra(&pix, &mut buf);
+        for (i, px) in buf.chunks_exact(4).enumerate() {
+            let s = &rgba[i * 4..i * 4 + 4];
+            assert_eq!(&px[..3], &[s[2], s[1], s[0]], "px {i}");
+            assert_eq!(px[3], 255);
+        }
+        // Rect conversion packs only the requested region, matching the scalar layout.
+        let mut buf2 = vec![0xAAu8; (w * h * 4) as usize];
+        let rect = IRect::new(3, 2, 5, 3);
+        let (rx, ry, rw, rh) = to_bgra_rect_packed(&pix, &mut buf2, &rect);
+        assert_eq!((rx, ry, rw, rh), (3, 2, 5, 3));
+        assert_eq!(buf2.len(), (rw * rh * 4) as usize);
+        for y in 0..rh {
+            for x in 0..rw {
+                let si = (((ry + y) * w as i32 + rx + x) * 4) as usize;
+                let di = ((y * rw + x) * 4) as usize;
+                assert_eq!(&buf2[di..di + 4], &buf[si..si + 4], "inside {x},{y}");
+            }
+        }
+    }
+
+    #[test]
     fn property_bar_layouts_and_hits() {
         let (sw, sh) = (1024, 600);
         let sel = IRect::new(60, 50, 760, 420);
@@ -2150,6 +2547,53 @@ mod tests {
         assert!(changed(100, 88, 150, 122) > 20, "bold text");
         assert!(changed(180, 130, 220, 170) > 30, "fine mosaic");
         assert!(changed(220, 120, 265, 180) > 400, "large number badge");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_overlay_redraw() {
+        use std::time::Instant;
+        for (sw, sh) in [(2560_i32, 1440_i32), (3840, 2160)] {
+            let base = gradient_base(sw as u32, sh as u32);
+            let mut frame = base.clone();
+            let sel = IRect::new(400, 300, 1000, 700);
+            let shapes = vec![
+                Shape::rect(450.0, 350.0, 800.0, 600.0, PALETTE[0], 3.0),
+                Shape::arrow(900.0, 500.0, 1100.0, 380.0, PALETTE[3], 3.0),
+                Shape::pen(vec![(500.0, 700.0), (700.0, 680.0), (900.0, 740.0)], PALETTE[1], 4.0),
+                Shape::mosaic(vec![(1000.0, 700.0), (1200.0, 720.0)]),
+                Shape::text(520.0, 820.0, "标注性能测试 Benchmark 123".into(), 22.0, PALETTE[4]),
+            ];
+            let tb = layout_toolbar(&sel, sw, sh);
+            let hover = vec![0.0_f32; tb.buttons.len()];
+            let pill = tb.buttons.iter().find(|b| b.action == BtnAction::Tool(Tool::Rect)).map(|b| (b.rect.x as f32, b.rect.w as f32));
+            let fx = ToolbarFx { hover: &hover, pressed: None, selected_pill: pill, appear: 1.0, lift: 0.0 };
+            let n = 10;
+            copy_pixmap(&mut frame, &base);
+            draw_shapes(&mut frame, &shapes, None, 0.0, 0.0, &base);
+            draw_selection_chrome(&mut frame, &sel, true);
+            draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, false, &fx);
+            let mut buf = Vec::new();
+            to_bgra(&frame, &mut buf);
+            let t0 = Instant::now();
+            for _ in 0..n { copy_pixmap(&mut frame, &base); }
+            let copy_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                copy_pixmap(&mut frame, &base);
+                draw_shapes(&mut frame, &shapes, None, 0.0, 0.0, &base);
+                draw_selection_chrome(&mut frame, &sel, true);
+                draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, false, &fx);
+            }
+            let full_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let t0 = Instant::now();
+            for _ in 0..n { to_bgra(&frame, &mut buf); }
+            let bgra_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let t0 = Instant::now();
+            for _ in 0..n { draw_selection_chrome(&mut frame, &sel, false); }
+            let chrome_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("{sw}x{sh}: copy={copy_ms:.2}ms full_draw={full_ms:.2}ms to_bgra={bgra_ms:.2}ms chrome={chrome_ms:.2}ms");
+        }
     }
 
     #[test]

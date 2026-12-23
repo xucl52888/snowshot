@@ -197,23 +197,32 @@ pub fn rasterize(text: &str, px_height: f32, weight: u32) -> Option<TextMask> {
 }
 
 thread_local! {
-    static CACHE: RefCell<HashMap<(String, i32, u32), Rc<TextMask>>> = RefCell::new(HashMap::new());
+    // (rounded px height, weight) -> text -> coverage mask. Two levels so the
+    // hot lookup borrows `&str` and performs zero allocations on a cache hit.
+    static CACHE: RefCell<HashMap<(i32, u32), HashMap<String, Rc<TextMask>>>> =
+        RefCell::new(HashMap::new());
 }
 
-/// Cached rasterisation keyed by (text, pixel height, weight). Masks are small,
+/// Cached rasterisation keyed by (pixel height, weight, text). Masks are small,
 /// so an unbounded map is fine for a short-lived screenshot session.
 pub fn rasterize_cached_weight(text: &str, px_height: f32, weight: u32) -> Option<Rc<TextMask>> {
-    let key = (text.to_string(), px_height.round() as i32, weight);
-    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    let pk = (px_height.round() as i32, weight);
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow()
+            .get(&pk)
+            .and_then(|map| map.get(text))
+            .cloned()
+    }) {
         return Some(hit);
     }
     let mask = Rc::new(rasterize(text, px_height, weight)?);
     CACHE.with(|c| {
         let mut map = c.borrow_mut();
-        if map.len() > 384 {
+        let total: usize = map.values().map(|m| m.len()).sum();
+        if total > 384 {
             map.clear();
         }
-        map.insert(key, mask.clone());
+        map.entry(pk).or_default().insert(text.to_string(), mask.clone());
     });
     Some(mask)
 }

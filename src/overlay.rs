@@ -157,6 +157,18 @@ struct Session {
     prop_inside: bool,
     prop_bar: Option<PropBar>,
     toolbar: Option<Toolbar>,
+    // P0 performance: cached stage snapshot + dirty-rect present tracking.
+    cached_stage: Pixmap,
+    stage_key: Option<u64>,
+    prev_sel: Option<IRect>,
+    prev_tb: Option<IRect>,
+    prev_panel: Option<IRect>,
+    prev_prop: Option<IRect>,
+    prev_hint: Option<IRect>,
+    prev_shape_bounds: Option<IRect>,
+    full_present: bool,
+    rect_buf: Vec<u8>,
+    anim_timer_on: bool,
     edit: Option<TextEdit>,
     last_down: Option<(i32, i32, Instant)>,
     want_close: bool,
@@ -199,6 +211,7 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
     text::clear_cache();
     register_class();
     let frame = Pixmap::new(base.width(), base.height()).ok_or("无法创建画布")?;
+    let cached_stage = Pixmap::new(base.width(), base.height()).ok_or("无法创建画布")?;
 
     let hwnd = CLASS_NAME.with(|name| unsafe {
         let hinstance = GetModuleHandleW(null_mut());
@@ -264,6 +277,17 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         prop_inside: false,
         prop_bar: None,
         toolbar: None,
+        cached_stage,
+        stage_key: None,
+        prev_sel: None,
+        prev_tb: None,
+        prev_panel: None,
+        prev_prop: None,
+        prev_hint: None,
+        prev_shape_bounds: None,
+        full_present: true,
+        rect_buf: Vec::new(),
+        anim_timer_on: true,
         edit: None,
         last_down: None,
         want_close: false,
@@ -330,27 +354,93 @@ fn effective_shapes(s: &Session) -> &[Shape] {
     }
 }
 
+fn expand_rect(r: IRect, m: i32, sw: i32, sh: i32) -> IRect {
+    let x0 = (r.x - m).clamp(0, sw);
+    let y0 = (r.y - m).clamp(0, sh);
+    let x1 = (r.right() + m).clamp(0, sw);
+    let y1 = (r.bottom() + m).clamp(0, sh);
+    IRect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+}
+
+fn union_rect(a: Option<IRect>, b: IRect) -> Option<IRect> {
+    if b.w <= 0 || b.h <= 0 {
+        return a;
+    }
+    Some(match a {
+        None => b,
+        Some(a) => {
+            let x0 = a.x.min(b.x);
+            let y0 = a.y.min(b.y);
+            let x1 = a.right().max(b.right());
+            let y1 = a.bottom().max(b.bottom());
+            IRect::new(x0, y0, x1 - x0, y1 - y0)
+        }
+    })
+}
+
+fn stage_key(s: &Session, show_handles: bool) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (s.stage == Stage::Adjust).hash(&mut h);
+    match s.sel {
+        Some(r) => {
+            1u8.hash(&mut h);
+            r.x.hash(&mut h);
+            r.y.hash(&mut h);
+            r.w.hash(&mut h);
+            r.h.hash(&mut h);
+        }
+        None => 0u8.hash(&mut h),
+    }
+    show_handles.hash(&mut h);
+    render::hash_shapes(&mut h, effective_shapes(s), s.current.as_ref());
+    h.finish()
+}
+
 fn redraw(s: &mut Session) {
-    render::copy_pixmap(&mut s.frame, &s.base);
+    if !s.anim_timer_on {
+        unsafe {
+            SetTimer(s.hwnd, ANIM_TIMER_ID, ANIM_TICK_MS, None);
+        }
+        s.anim_timer_on = true;
+    }
+    let show_handles = s.stage == Stage::Adjust && s.drag.is_none();
+    let key = stage_key(s, show_handles);
+    let stage_changed = s.full_present || s.stage_key != Some(key);
 
-    {
-        let Session {
-            frame,
-            base,
-            store,
-            live_shapes,
-            current,
-            ..
-        } = s;
-        let shapes: &[Shape] = live_shapes.as_deref().unwrap_or(store.shapes());
-        render::draw_shapes(frame, shapes, current.as_ref(), 0.0, 0.0, base);
+    // ---- Stage layer: base + annotations + selection chrome ----
+    if stage_changed {
+        render::copy_pixmap(&mut s.frame, &s.base);
+        {
+            let Session {
+                frame,
+                base,
+                store,
+                live_shapes,
+                current,
+                ..
+            } = s;
+            let shapes: &[Shape] = live_shapes.as_deref().unwrap_or(store.shapes());
+            render::draw_shapes(frame, shapes, current.as_ref(), 0.0, 0.0, base);
+        }
+        if let Some(sel) = s.sel {
+            render::draw_selection_chrome(&mut s.frame, &sel, show_handles);
+        }
+        // Keep a clean stage snapshot so UI-only frames can restore just the
+        // rectangles that the previous toolbar/panel/hint painted over.
+        render::copy_pixmap(&mut s.cached_stage, &s.frame);
+        s.stage_key = Some(key);
+    } else {
+        for r in [s.prev_tb, s.prev_panel, s.prev_prop, s.prev_hint]
+            .into_iter()
+            .flatten()
+        {
+            render::copy_rect(&mut s.frame, &s.cached_stage, &expand_rect(r, 24, s.sw, s.sh));
+        }
     }
 
-    if let Some(sel) = s.sel {
-        let show_handles = s.stage == Stage::Adjust && s.drag.is_none();
-        render::draw_selection_chrome(&mut s.frame, &sel, show_handles);
-    }
-
+    // ---- UI layer: toolbar, secondary bubble, hint ----
     if s.stage == Stage::Adjust && s.drag.is_none() && s.edit.is_none() {
         if let Some(sel) = s.sel {
             let tb = render::layout_toolbar(&sel, s.sw, s.sh);
@@ -414,7 +504,9 @@ fn redraw(s: &mut Session) {
                         .map(|b| b.rect.x + b.rect.w / 2)
                         .unwrap_or(tb.pill.x + tb.pill.w / 2);
                     let style = s.current_style();
-                    if let Some(pb) = render::layout_prop_bar(&tb, s.tool, &style, s.sw, s.sh, anchor_x) {
+                    if let Some(pb) =
+                        render::layout_prop_bar(&tb, s.tool, &style, s.sw, s.sh, anchor_x)
+                    {
                         let pe = theme::ease_out_cubic(s.prop_appear);
                         render::draw_prop_bar(
                             &mut s.frame,
@@ -444,35 +536,89 @@ fn redraw(s: &mut Session) {
         s.prop_bar = None;
     }
 
-    if s.stage == Stage::Select && s.drag.is_none() {
-        draw_hint(s);
+    let hint_rect = if s.stage == Stage::Select && s.drag.is_none() {
+        draw_hint(s)
+    } else {
+        None
+    };
+
+    // ---- Dirty-rect present ----
+    let cur_tb = s.toolbar.as_ref().map(|tb| tb.pill);
+    let cur_panel = s.panel.as_ref().map(|p| p.rect);
+    let cur_prop = s.prop_bar.as_ref().map(|pb| pb.bar);
+    let cur_shape_bounds = render::shapes_bounds(effective_shapes(s), s.current.as_ref());
+
+    let sel_presence_changed = s.prev_sel.is_some() != s.sel.is_some();
+    let force_full = s.full_present || sel_presence_changed;
+
+    let (sw_, sh_) = (s.sw, s.sh);
+    let mut dirty: Option<IRect> = None;
+    let add = |r: IRect, m: i32, dirty: &mut Option<IRect>| {
+        *dirty = union_rect(*dirty, expand_rect(r, m, sw_, sh_));
+    };
+    for r in [
+        s.prev_tb.map(|r| (r, 24)),
+        cur_tb.map(|r| (r, 24)),
+        s.prev_panel.map(|r| (r, 20)),
+        cur_panel.map(|r| (r, 20)),
+        s.prev_prop.map(|r| (r, 24)),
+        cur_prop.map(|r| (r, 24)),
+        s.prev_hint.map(|r| (r, 16)),
+        hint_rect.map(|r| (r, 16)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        add(r.0, r.1, &mut dirty);
+    }
+    if stage_changed {
+        for r in [s.prev_sel, s.sel]
+            .into_iter()
+            .flatten()
+            .map(|r| (r, 36))
+            .chain(
+                [s.prev_shape_bounds, cur_shape_bounds]
+                    .into_iter()
+                    .flatten()
+                    .map(|r| (r, 16)),
+            )
+        {
+            add(r.0, r.1, &mut dirty);
+        }
     }
 
-    present(s);
+    s.prev_sel = s.sel;
+    s.prev_tb = cur_tb;
+    s.prev_panel = cur_panel;
+    s.prev_prop = cur_prop;
+    s.prev_hint = hint_rect;
+    s.prev_shape_bounds = cur_shape_bounds;
+    s.full_present = false;
+
+    let full_area = s.sw as i64 * s.sh as i64;
+    let big = dirty
+        .map(|d| d.w as i64 * d.h as i64 * 100 >= full_area * 60)
+        .unwrap_or(false);
+    if force_full || big {
+        present(s);
+    } else if let Some(d) = dirty {
+        present_rect(s, d);
+    }
+    // If `dirty` is None the screen already matches `frame`: nothing to blit.
 }
 
-fn draw_hint(s: &mut Session) {
+fn draw_hint(s: &mut Session) -> Option<IRect> {
     let e = theme::ease_out_cubic(s.hint_appear);
     if e <= 0.01 {
-        return;
+        return None;
     }
     const PX: f32 = 13.0;
     const CAP_PX: f32 = 12.0;
-    let Some(label_m) = text::rasterize_cached("拖动框选区域", PX) else {
-        return;
-    };
-    let Some(enter_m) = text::rasterize_semibold("Enter", CAP_PX) else {
-        return;
-    };
-    let Some(esc_m) = text::rasterize_semibold("Esc", CAP_PX) else {
-        return;
-    };
-    let Some(done_m) = text::rasterize_cached("完成", PX) else {
-        return;
-    };
-    let Some(cancel_m) = text::rasterize_cached("取消", PX) else {
-        return;
-    };
+    let label_m = text::rasterize_cached("拖动框选区域", PX)?;
+    let enter_m = text::rasterize_semibold("Enter", CAP_PX)?;
+    let esc_m = text::rasterize_semibold("Esc", CAP_PX)?;
+    let done_m = text::rasterize_cached("完成", PX)?;
+    let cancel_m = text::rasterize_cached("取消", PX)?;
 
     let cap_h = 22.0;
     let cap_pad = 7.0;
@@ -585,6 +731,12 @@ fn draw_hint(s: &mut Session) {
     blend(&mut s.frame, &esc_m, cx + cap_pad, theme::with_alpha(theme::TEXT_PRIMARY, a));
     cx += esc_w + sub_gap;
     blend(&mut s.frame, &cancel_m, cx, theme::with_alpha(theme::TEXT_SECONDARY, a));
+    Some(IRect::new(
+        x.floor() as i32,
+        y.floor() as i32,
+        w.ceil() as i32,
+        row_h.ceil() as i32,
+    ))
 }
 
 /// Advance every overlay animation by one timer tick. Returns true when the
@@ -680,14 +832,60 @@ fn tick_motion(s: &mut Session) -> bool {
     if let Some(p) = s.pill {
         if now.duration_since(p.start).as_secs_f32() * 1000.0 >= PILL_MS {
             s.pill = None;
-            changed = true;
         }
+        // Keep ticking while the pill slides, and repaint once more on the
+        // frame where it is cleared.
+        changed = true;
     }
     changed
 }
 
 fn present(s: &mut Session) {
-    present_pixmap(s.hwnd, &s.frame, &mut s.present);
+    render::to_bgra(&s.frame, &mut s.present);
+    blit_bgra(s.hwnd, &s.present, s.sw, s.sh, 0, 0);
+}
+
+fn present_rect(s: &mut Session, rect: IRect) {
+    let (x, y, w, h) = render::to_bgra_rect_packed(&s.frame, &mut s.rect_buf, &rect);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    blit_bgra(s.hwnd, &s.rect_buf, w, h, x, y);
+}
+
+/// Blit a tightly-packed top-down BGRA buffer (`w`×`h`) to `(dx, dy)`.
+fn blit_bgra(hwnd: HWND, buf: &[u8], w: i32, h: i32, dx: i32, dy: i32) {
+    if w <= 0 || h <= 0 || buf.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    unsafe {
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let hdc = GetDC(hwnd);
+        if !hdc.is_null() {
+            StretchDIBits(
+                hdc,
+                dx,
+                dy,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                buf.as_ptr() as *const c_void,
+                &bmi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+            ReleaseDC(hwnd, hdc);
+        }
+    }
 }
 
 /// Blit an opaque RGBA pixmap onto a window's client area via GDI.
@@ -1578,13 +1776,25 @@ unsafe extern "system" fn overlay_wndproc(
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = zeroed();
                 BeginPaint(hwnd, &mut ps);
+                // A paint cycle means the window content may have been lost:
+                // repaint the whole client area instead of a dirty rect only.
+                s.full_present = true;
                 redraw(s);
                 EndPaint(hwnd, &ps);
                 handled = Some(0);
             }
             WM_TIMER => {
-                if wparam == ANIM_TIMER_ID && tick_motion(s) {
-                    redraw(s);
+                if wparam == ANIM_TIMER_ID {
+                    if tick_motion(s) {
+                        redraw(s);
+                    } else {
+                        // Nothing is animating: stop the 16ms timer until the
+                        // next event restarts it from `redraw`.
+                        unsafe {
+                            KillTimer(hwnd, ANIM_TIMER_ID);
+                        }
+                        s.anim_timer_on = false;
+                    }
                 }
                 handled = Some(0);
             }
