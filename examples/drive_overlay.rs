@@ -17,7 +17,7 @@
 //!   text:CONTENT                                     text tool + type + Enter
 //!   movesel:dx,dy                                    Select tool, drag selection by delta
 //!   resize:dx,dy                                     Select tool, drag SE handle by delta
-//!   scroll | ocr | record                            click toolbar scroll / OCR / record button
+//!   scroll | ocr | record | gif                      click toolbar scroll / OCR / record / GIF button
 //!   pin                                              click toolbar pin button (finishes)
 //!   finish                                           click green ✓ (finishes)
 //!   enter | esc                                      keyboard finish / cancel
@@ -46,7 +46,7 @@ const N_TOOLS: i32 = 11;
 const N_COLORS: i32 = 6;
 const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + N_COLORS * TB_COLOR_W + TB_GAP + 3 * TB_BTN
     + TB_GAP
-    + 6 * TB_BTN
+    + 7 * TB_BTN
     + TB_PAD * 2;
 const PANEL_W: i32 = 4 * 42 + 12;
 const PANEL_H: i32 = 44;
@@ -108,7 +108,7 @@ struct Layout {
 
 impl Layout {
     /// Toolbar button index → centre. Order: tools(0..10), colours(11..16), width(17), undo(18), redo(19),
-    /// scroll(20), ocr(21), record(22), pin(23), finish(24), cancel(25).
+    /// scroll(20), ocr(21), record(22), record_gif(23), pin(24), finish(25), cancel(26).
     fn slot(&self, slot: i32) -> (i32, i32) {
         let mut x = self.pill_x + TB_PAD;
         if slot < N_TOOLS {
@@ -318,13 +318,18 @@ fn main() {
                     click(h, bx, by);
                     println!("record clicked");
                 }
-                "pin" => {
+                "gif" => {
                     let (bx, by) = lay.slot(23);
+                    click(h, bx, by);
+                    println!("gif clicked");
+                }
+                "pin" => {
+                    let (bx, by) = lay.slot(24);
                     click(h, bx, by);
                     println!("pin clicked");
                 }
                 "finish" => {
-                    let (bx, by) = lay.slot(24);
+                    let (bx, by) = lay.slot(25);
                     click(h, bx, by);
                     println!("finish clicked");
                 }

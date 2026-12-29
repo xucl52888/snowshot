@@ -1632,6 +1632,13 @@ fn click_button(s: &mut Session, idx: usize) {
                 s.want_close = true;
             }
         }
+        BtnAction::RecordGif => {
+            if let Some(sel) = s.sel {
+                s.size_open = false;
+                s.action = CloseAction::Record(sel, true);
+                s.want_close = true;
+            }
+        }
         BtnAction::Pin => {
             if finish(s, true) {
                 s.want_close = true;

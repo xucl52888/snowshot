@@ -1117,6 +1117,7 @@ pub enum BtnAction {
     Scroll,
     Ocr,
     Record,
+    RecordGif,
     Pin,
     Finish,
     Cancel,
@@ -1161,7 +1162,7 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
         + TB_GAP
         + 3 * TB_BTN // width, undo, redo
         + TB_GAP
-        + 6 * TB_BTN; // scroll, ocr, record, pin, finish, cancel
+        + 7 * TB_BTN; // scroll, ocr, record, gif, pin, finish, cancel
     let pill_w = content_w + TB_PAD * 2;
 
     // Prefer below the selection; flip above when there is no room.
@@ -1222,6 +1223,7 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
     push(&mut buttons, TB_BTN, BtnAction::Scroll, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Ocr, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Record, &mut x);
+    push(&mut buttons, TB_BTN, BtnAction::RecordGif, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Pin, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Finish, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Cancel, &mut x);
@@ -2010,6 +2012,21 @@ fn draw_icon(
                 fg,
             );
         }
+        BtnAction::RecordGif => {
+            // video frame outline with a "GIF" wordmark inside
+            if let Some(path) = rounded_rect_path(cx - 11.5, cy - 7.5, 23.0, 15.0, 4.0) {
+                stroke_round_poly(pix, &path, 1.5, fg);
+            }
+            let mut mask = text::rasterize_cached_weight("GIF", 9.2, 600);
+            if mask.as_ref().map(|m| m.width > 19).unwrap_or(false) {
+                mask = text::rasterize_cached_weight("GIF", 8.4, 600);
+            }
+            if let Some(m) = mask {
+                let tx = (cx - m.width as f32 / 2.0).round() as i32;
+                let ty = (cy - m.height as f32 / 2.0).round() as i32;
+                blend_mask(pix, &m, tx, ty, fg);
+            }
+        }
         BtnAction::Pin => {
             // pushpin: head bar, tapered body, needle
             fill_round_rect(pix, cx - 6.0, cy - 7.0, 12.0, 2.6, 1.2, fg);
@@ -2382,13 +2399,14 @@ mod tests {
 
         // Toolbar buttons cover every tool, colour, width, undo/redo, pin, finish, cancel.
         let kinds: Vec<BtnAction> = tb.buttons.iter().map(|b| b.action).collect();
-        assert_eq!(kinds.len(), Tool::ALL.len() + PALETTE.len() + 6 + 3);
+        assert_eq!(kinds.len(), Tool::ALL.len() + PALETTE.len() + 7 + 3);
         assert!(kinds.contains(&BtnAction::Finish));
         assert!(kinds.contains(&BtnAction::Cancel));
         assert!(kinds.contains(&BtnAction::Pin));
         assert!(kinds.contains(&BtnAction::Scroll));
         assert!(kinds.contains(&BtnAction::Ocr));
         assert!(kinds.contains(&BtnAction::Record));
+        assert!(kinds.contains(&BtnAction::RecordGif));
         assert!(kinds.contains(&BtnAction::WidthOpen));
         for t in Tool::ALL {
             assert!(kinds.contains(&BtnAction::Tool(t)), "missing {t:?}");
