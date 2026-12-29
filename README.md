@@ -1,9 +1,9 @@
 # RustShot
 
 一个参考 [SnowAir](https://github.com/CM-idea/SnowAir) 的交互与取舍、用 **原生 Rust（无 WebView）** 实现的轻量截图工具。
-Windows 10 1809+ / 11 x64，单个 exe 约 **1.19 MB**，常驻托盘、F1 截图，也可作为命令行工具被宿主程序（如 Electron 的 Lightbox）直接调起。
+Windows 10 1809+ / 11 x64，单个 exe 约 **1.31 MB**，常驻托盘、F1 截图，也可作为命令行工具被宿主程序（如 Electron 的 Lightbox）直接调起。
 
-> 当前版本 0.6.4 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」+ M4「录屏（H.264 MP4，仅画面无声音；0.4.1 码率/档位优化，0.4.2 恒定 QP，0.4.3 长截图拼接增强，0.4.4 长截图自动滚动）」+ 0.5.0「自绘 UI 视觉与动效升级」+ 0.5.1「工具栏改为 SnowAir 风格平面样式（无投影）」+ 0.6.0「工具属性栏（二级选项菜单）与形状样式」+ 0.6.1「录屏完成后选择保存位置」+ 0.6.2「录屏抓帧性能优化」+ 0.6.3「截图覆盖层 P0 性能优化（快速压暗 / 向量化 BGRA / 舞台缓存 + 脏矩形刷新）」+ 0.6.4「长截图抓帧与拼接移到后台工作线程（P1）」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
+> 当前版本 0.7.0 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」+ M4「录屏（H.264 MP4，仅画面无声音；0.4.1 码率/档位优化，0.4.2 恒定 QP，0.4.3 长截图拼接增强，0.4.4 长截图自动滚动）」+ 0.5.0「自绘 UI 视觉与动效升级」+ 0.5.1「工具栏改为 SnowAir 风格平面样式（无投影）」+ 0.6.0「工具属性栏（二级选项菜单）与形状样式」+ 0.6.1「录屏完成后选择保存位置」+ 0.6.2「录屏抓帧性能优化」+ 0.6.3「截图覆盖层 P0 性能优化（快速压暗 / 向量化 BGRA / 舞台缓存 + 脏矩形刷新）」+ 0.6.4「长截图抓帧与拼接移到后台工作线程（P1）」+ 0.7.0「录屏新增 GIF 输出（自研无依赖 GIF89a 编码器）」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
 
 ## 功能
 
@@ -86,10 +86,17 @@ Windows 10 1809+ / 11 x64，单个 exe 约 **1.19 MB**，常驻托盘、F1 截�
 - 托盘模式完成后弹气泡通知（路径/时长/大小）；托盘退出时若正在录制会先取消并清理
 - 不写图片历史、不进贴图；`--scroll` / `--record` 均无交互界面叠加到捕获区域（控制条默认放在区域外侧）
 
+**GIF 录制（0.7.0，自研无依赖 GIF89a 编码器）**
+- 入口：托盘右键「录制 GIF（选区后开始）」；CLI `--gif` 或 `--format gif`（`--record --format gif` 亦可，单独 `--gif` 自动进入录屏模式）；或在 `config.json` 设 `"record_format": "gif"` 作为默认录屏格式。使用方式与录屏一致：选区 → 控制条（显示「GIF 录制中」）→ Enter/✓ 完成、Esc/✕ 取消、暂停、`--duration` 上限
+- 编码器 `src/gif.rs`（零第三方依赖）：GIF89a + NETSCAPE2.0 无限循环；每帧局部调色板（5-bit 直方图 + 中位切分 + 加权平均取色，首帧最多 256 色，差分帧最多 255 色 + 1 个透明索引）；与上一帧逐像素比较（行级 memcmp 快速跳过未变行），只编码变化像素的包围盒，盒内未变像素写透明索引并以 disposal=1 保留，静止画面只推进时间不产生新图；LZW 压缩（固定 8192 槽开放寻址哈希表、码宽 9→12 位、字典满自动 clear、255 字节子块）；1/100 秒时间轴：当前帧先缓冲，直到下一次变化（或结束时）才写入显示延迟，所有 delay 之和严格等于录制时长
+- 帧率：GIF 默认 **10fps**（`record_gif_fps`，5–30 可配；`--fps` 可覆盖，GIF 上限 30），MP4 默认仍为 20fps；暂停、时长上限、恒帧率补帧（落下的槽只推进时间并 `hold`）与 MP4 完全一致
+- 保存与取消：复用 0.6.1 流程——托盘模式写 `%TEMP%\RustShot\Record_时间戳.gif`，停止后弹「保存录屏」对话框（过滤器 `GIF 图片 (*.gif)`，默认文件名 `Record_时间戳.gif`），取消对话框回退默认目录，取消录制丢弃临时文件；CLI 默认 `图片\RustShot\Record_时间戳.gif` 或 `--output` 指定路径；托盘气泡标题「RustShot GIF 录制完成」
+- 实测（2560×1440，`record_target` 640×360 每 80ms 全画面变化）：10fps 录 3 秒 = 30 帧槽 / 29 张图 / 890KB，编码 5.1ms/帧（抓帧 44.5ms 由桌面合成决定）；含静态背景的 1400×600 区域录 2 秒 = 20 张差分帧，Pillow 13 独立解码确认静态区域逐帧不变、总时长 2000ms；静止画面录 2 秒 = 1 张图 + 2000ms 延迟，52KB；Pillow 解码校验帧数、delay 总和与合成像素全部正确；隔离环境 GUI 验证「GIF 录制中」控制条、另存为对话框预填 `.gif` 文件名、Esc 取消回退默认目录、录制中 Esc 取消退出码 2 且无残留文件
+
 ## 构建与测试
 
 ```bash
-cargo test                   # 62 个单测（另有 2 个 ignored 性能基准 bench_overlay_redraw / bench_scroll_capture）：几何 / 模型变换 / 撤销栈 / 配置 / CLI / 渲染导出 / 贴图缩放 / BGRA 向量化与局部转换 / 滚动拼接（含吸顶栏、小动画、快速跳转恢复、跨线程移交）/ OCR 文本整理 / 录屏 NV12（RGBA/BGRA 一致性）、码率、QP 与时长格式化 / 录屏移动与唯一保存路径 / 主题色与缓动函数 / 属性栏布局与样式变体渲染
+cargo test                   # 70 个单测（另有 2 个 ignored 性能基准 bench_overlay_redraw / bench_scroll_capture）：几何 / 模型变换 / 撤销栈 / 配置 / CLI / 渲染导出 / 贴图缩放 / BGRA 向量化与局部转换 / 滚动拼接（含吸顶栏、小动画、快速跳转恢复、跨线程移交）/ OCR 文本整理 / 录屏 NV12（RGBA/BGRA 一致性）、码率、QP 与时长格式化 / 录屏移动与唯一保存路径 / 录屏格式与 GIF 帧率解析 / GIF 编码器（LZW 往返与字典重置、中位切分量化、帧差包围盒、带透明合成的完整 GIF 解码与时间轴校验）/ 主题色与缓动函数 / 属性栏布局与样式变体渲染
 cargo build --release        # 产物：target/release/rustshot.exe
 cargo build --release --examples   # 冒烟驱动、测试靶程序与 MP4 解码校验工具
 ```
@@ -111,8 +118,10 @@ rustshot.exe [选项]
       --scroll            交互框选后自动开始长截图（滚动拼接）
       --mode <MODE>       region | fullscreen | primary | scroll
       --ocr               文字识别：输出识别文本而非图片（配合 --output 写文件，否则打印到 stdout）
-      --record            录屏（仅画面无声音，H.264 MP4）：交互框选后自动开始；Enter/✓ 结束，Esc/✕ 取消
-      --fps <N>           录屏帧率（默认 20，范围 5–60）
+      --record            录屏（仅画面无声音，默认 H.264 MP4）：交互框选后自动开始；Enter/✓ 结束，Esc/✕ 取消
+      --gif               录屏输出 GIF（等价于 --record --format gif；默认 10fps，无声音）
+      --format <FMT>      录屏格式：mp4（默认）| gif
+      --fps <N>           录屏帧率（MP4 默认 20，GIF 默认 10 且上限 30；范围 5–60）
       --duration <SEC>    录屏时长上限（秒，0 = 不限）；到点自动保存
       --encoder <MODE>    录屏编码器：auto（默认，优先硬件编码器，画质更好）| software（强制软件编码）
       --qp <N>            录屏恒定 QP（1–51，默认 10，越小越清晰/体积越大；0 = 关闭恒定 QP）
@@ -193,13 +202,17 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
   "text_size_px": 22.0,
   "history_limit": 30,
   "record_encoder": "auto",
-  "record_qp": 10
+  "record_qp": 10,
+  "record_format": "mp4",
+  "record_gif_fps": 10
 }
 ```
 
 - `save_dir` 留空 = `%USERPROFILE%\Pictures\RustShot`；首次运行自动生成配置文件。
 - `record_encoder`：录屏编码器，`"auto"`（默认，允许使用硬件编码器，画质更好）或 `"software"`（强制 Microsoft 软件编码器，画质较低但兼容性最好）。
 - `record_qp`：录屏恒定 QP，默认 `10`（1–51，越小越清晰、动态画面体积越大；`0` 关闭恒定 QP 回到纯码率 VBR）。
+- `record_format`：录屏默认格式，`"mp4"`（默认）或 `"gif"`；托盘「录屏」与工具条录屏按钮使用该默认值，托盘「录制 GIF」与 CLI `--gif` / `--format` 可单次覆盖。
+- `record_gif_fps`：GIF 录制帧率，默认 `10`（有效范围 5–30，越界回退 10）。
 - 仅想复制不落盘：`"save_to_file": false`（截图仍会存入 `history\` 供托盘「最近截图」复制）。
 - `history_limit`：历史条数上限，`0` 关闭历史；掉出列表且位于 `history\` 内的存档会被清理，用户目录里的原图不会被删。
 - 日志：`%APPDATA%\RustShot\rustshot.log`。
@@ -212,7 +225,8 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 | `src/cli.rs` | 命令行解析、帮助文本、退出码常量、进程级 `RunOptions`（复制/保存/输出/贴图/滚动/OCR） |
 | `src/overlay.rs` | 覆盖窗口会话：框选/调整、工具交互、工具属性栏与按工具记忆的样式、线宽面板、标注跟随选区、舞台缓存与脏矩形局部刷新、空闲停表、文字子窗口、`CloseAction` 分发（完成/取消/滚动/OCR） |
 | `src/scroll.rs` | 长截图：纯逻辑 `Stitcher`/`Matcher`（变化掩码、静态带/吸顶栏跳过、画布落点唯一性校验、接缝覆盖、双向滚动、回滚去重、上限）+ 控制条/边框条窗口（含 ▶/⏸ 自动滚动按钮）、后台抓帧/拼接工作线程（`ScrollWorker`，复用 `CaptureSurface` + 向量 BGRA→RGBA，结果队列交回 UI）、UI 定时排空结果、自动滚动驱动（窗口定位 + 滚轮投递/SendInput 回退 + 闭环调速 + 到底判定）、按键轮询、收尾投递 |
-| `src/record.rs` | 录屏：BGRA/RGBA→NV12 转换、位率、时长格式化纯函数 + Media Foundation `IMFSinkWriter` H.264/MP4 工作线程（High profile、0.30 bpp、2s GOP、恒帧率、补帧、帧节拍诊断、暂停、取消）+ 保存对话框与文件移动/重名回退 + 控制条窗口与收尾（托盘通知 / 退出清理） |
+| `src/record.rs` | 录屏：BGRA/RGBA→NV12 转换、位率、时长格式化、格式/帧率解析纯函数 + Media Foundation `IMFSinkWriter` H.264/MP4 工作线程（High profile、0.30 bpp、2s GOP、恒帧率、补帧、帧节拍诊断、暂停、取消）与 GIF 工作线程（复用 `CaptureSurface` + `swap_rb` → `GifWriter`）+ 保存对话框（按格式切换过滤器/扩展名）与文件移动/重名回退 + 控制条窗口与收尾（托盘通知 / 退出清理） |
+| `src/gif.rs` | 自研无依赖 GIF89a 动画编码器：流式写出、与上一帧差分（包围盒 + 透明索引 + disposal 1）、5-bit 直方图中位切分调色板与 15-bit 查表量化、LZW（开放寻址哈希 + 子块）、1/100 秒精确时间轴；含测试用 GIF/LZW 解码器做全链路校验 |
 | `src/ocr.rs` | OCR：WinRT `Windows.Media.Ocr` 识别（工作线程 MTA、语言选择、超限缩放、CJK 空格整理）、结果窗口、文本投递 |
 | `src/deliver.rs` | 共享投递：剪贴板 / 指定路径或默认目录 PNG / 历史 / 贴图 |
 | `src/pin.rs` | 贴图窗口：置顶无边框、拖动、滚轮缩放、× / 双击 / Esc 关闭、右键菜单（复制、另存为） |
@@ -269,6 +283,9 @@ export APPDATA=%CD%\.smoke\appdata       # 隔离真实配置
         画布增长：裁掉重叠条后用新帧覆盖追加/前置（接缝由最新帧赢）；吸顶/吸底栏不计入内容范围
         无位移 → Unchanged；在动但放不下 → TooFast（保留基线，连续 10 帧后几何接续）；纹理不足 → Blank；超限 → Full
         结束: canvas(RGBA) → Pixmap → deliver(自动贴图预览)
+
+录屏(MP4): worker CaptureSurface.grab → bgra_to_nv12 → IMFSinkWriter(H.264/MP4) → Finalize
+录屏(GIF): worker CaptureSurface.grab → swap_rb(BGRA→RGBA) → GifWriter.add_frame(差分包围盒 + 中位切分调色板 + LZW) → finish
 ```
 
 ## 已知限制
@@ -280,13 +297,14 @@ export APPDATA=%CD%\.smoke\appdata       # 隔离真实配置
 - OCR：依赖系统 OCR 语言包（缺失会提示并返回失败）；引擎对 `ll`/`II` 等易混字形可能误识别；结果窗口不支持缩放/另存（用「复制文本」或 CLI `--output`）
 - 文字仅单行；贴图仅整体缩放，无角点手柄 / 透明度 / 旋转；输出仅 PNG（`--output` 扩展名不会被转换）
 - 录屏：仅画面无声音；只能先框选区域录制（录全屏请把选区拖满整屏）；抓屏仍为 GDI（CPU 占用较高、HDR 屏偏色、不含硬件光标）；Windows N/KN 版默认没有 Media Foundation H.264 编码器，需安装 Media Feature Pack；录屏不进图片历史/贴图
+- GIF 录制：仅 256 色（渐变有色带、无抖动），不支持半透明；全画面持续变化或视频类内容体积明显大于 H.264（适合小区域操作演示）；帧率上限 30fps（GIF delay 以 10ms 为单位）；无音频
 - 录屏画质：默认走硬件 H.264 编码器并启用恒定 QP（`record_qp` 默认 10）；`--encoder software` / 无硬件编码器时画质明显偏低且不认恒定 QP；恒定 QP 下动态画面码率随内容浮动，由 8× 目标码率的 Peak 保险丝封顶，但仍可能比固定码率模式文件大；`--qp 0` 可回到纯码率模式；H.264 4:2:0 色度采样会让彩色小字边缘略有损失；若屏幕上应用本身处于缩放/放大状态（文字被系统拉伸），录下来同样会糊，属于显示端问题
 - 无放大镜取色、二维码（后续继续）
 
 ## 后续可选方向
 
 - 长截图增强（参考 SnowAir 的后续项）：UIA ScrollPattern 按位置匀速滚动与「手动滚轮自动接管」、侧栏长图预览与悬停/拖动查看、完成后二次裁剪与长图标注、WGC 排除自身遮罩/悬停放大镜（同时解决控制条覆盖区域的问题）、抓帧/拼接线双线程与停稳后补清晰帧
-- 录屏增强：WGC/D3D11 抓帧（光标、窗口/显示器级）、系统声/麦克风、全屏一键录制；放大镜与取色器、二维码识别、滚动自动驱动、窗口级截图（`--window`）
+- 录屏增强：WGC/D3D11 抓帧（光标、窗口/显示器级）、系统声/麦克风、全屏一键录制；GIF 抖动/全局调色板与可选颜色数；放大镜与取色器、二维码识别、滚动自动驱动、窗口级截图（`--window`）
 
 ## 许可
 

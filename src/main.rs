@@ -5,7 +5,8 @@
 //!   cli.rs      command-line parsing, exit codes, process-wide run options
 //!   overlay.rs  full-screen overlay session (selection, annotations, toolbar)
 //!   scroll.rs   scrolling (long) screenshot: stitcher + floating control bar
-//!   record.rs   screen recording (video only): GDI capture + Media Foundation H.264/MP4
+//!   record.rs   screen recording (video only): GDI capture + Media Foundation H.264/MP4 or GIF
+//!   gif.rs      dependency-free animated GIF89a encoder (median cut, frame diff, LZW)
 //!   ocr.rs      Windows.Media.Ocr recognition, result window, text delivery
 //!   deliver.rs  shared image delivery: clipboard / PNG / history / pin
 //!   pin.rs      pinned image windows (贴图): drag / zoom / copy / save-as
@@ -24,6 +25,7 @@ mod cli;
 mod config;
 mod deliver;
 mod geom;
+mod gif;
 mod history;
 mod model;
 mod ocr;
@@ -78,6 +80,7 @@ const MENU_SCROLL: usize = 2;
 const MENU_RECORD: usize = 3;
 const MENU_EXIT: usize = 4;
 const MENU_HISTORY_DIR: usize = 5;
+const MENU_RECORD_GIF: usize = 6;
 const MENU_HISTORY_BASE: usize = 100;
 const HISTORY_MENU_MAX: usize = 12;
 
@@ -86,12 +89,19 @@ thread_local! {
     static TRAY_ON: Cell<bool> = const { Cell::new(false) };
     static TRAY_SCROLL_REQ: Cell<bool> = const { Cell::new(false) };
     static TRAY_RECORD_REQ: Cell<bool> = const { Cell::new(false) };
+    static TRAY_GIF_REQ: Cell<bool> = const { Cell::new(false) };
 }
 
 /// True once when the tray menu asked for screen recording; consumed by the
 /// next overlay session so its selection hands over to `record::start`.
 pub fn take_tray_record_request() -> bool {
     TRAY_RECORD_REQ.with(|c| c.replace(false))
+}
+
+/// True once when the tray menu asked for a GIF recording; consumed together
+/// with the record request by the next overlay session.
+pub fn take_tray_gif_request() -> bool {
+    TRAY_GIF_REQ.with(|c| c.replace(false))
 }
 
 /// True once when the tray menu asked for a scrolling capture; consumed by the
@@ -584,10 +594,12 @@ fn show_tray_menu(hwnd: HWND) {
         let item_capture = wide(&format!("截图  ({hotkey})"));
         let item_scroll = wide("长截图（选区后滚动自动拼接）");
         let item_record = wide("录屏（选区后开始，无声音）");
+        let item_gif = wide("录制 GIF（选区后开始）");
         let item_exit = wide("退出");
         AppendMenuW(hmenu, MF_STRING, MENU_CAPTURE, item_capture.as_ptr());
         AppendMenuW(hmenu, MF_STRING, MENU_SCROLL, item_scroll.as_ptr());
         AppendMenuW(hmenu, MF_STRING, MENU_RECORD, item_record.as_ptr());
+        AppendMenuW(hmenu, MF_STRING, MENU_RECORD_GIF, item_gif.as_ptr());
 
         // ---- Recent captures submenu ----
         let entries = history::list();
@@ -642,6 +654,13 @@ fn show_tray_menu(hwnd: HWND) {
             TRAY_RECORD_REQ.with(|c| c.set(true));
             if !trigger_capture() {
                 TRAY_RECORD_REQ.with(|c| c.set(false));
+            }
+        } else if cmd == MENU_RECORD_GIF {
+            TRAY_RECORD_REQ.with(|c| c.set(true));
+            TRAY_GIF_REQ.with(|c| c.set(true));
+            if !trigger_capture() {
+                TRAY_RECORD_REQ.with(|c| c.set(false));
+                TRAY_GIF_REQ.with(|c| c.set(false));
             }
         } else if cmd == MENU_EXIT {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);

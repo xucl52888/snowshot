@@ -65,7 +65,8 @@ enum CloseAction {
     Finish,
     Scroll(IRect),
     Ocr(IRect),
-    Record(IRect),
+    /// Record the selection; `true` forces GIF output (tray "录制 GIF").
+    Record(IRect, bool),
 }
 
 /// Hand-over requested as soon as the user finishes selecting a region.
@@ -73,7 +74,7 @@ enum CloseAction {
 enum AutoAction {
     None,
     Scroll,
-    Record,
+    Record(bool),
 }
 
 enum Drag {
@@ -297,12 +298,13 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
             if run.scroll {
                 AutoAction::Scroll
             } else if run.record {
-                AutoAction::Record
+                AutoAction::Record(false)
             } else if crate::take_tray_scroll_request() {
                 AutoAction::Scroll
             } else if crate::take_tray_record_request() {
-                AutoAction::Record
+                AutoAction::Record(crate::take_tray_gif_request())
             } else {
+                crate::take_tray_gif_request();
                 AutoAction::None
             }
         },
@@ -1476,7 +1478,7 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
                     let act = std::mem::replace(&mut s.auto_action, AutoAction::None);
                     s.action = match act {
                         AutoAction::Scroll => CloseAction::Scroll(r),
-                        AutoAction::Record => CloseAction::Record(r),
+                        AutoAction::Record(gif) => CloseAction::Record(r, gif),
                         AutoAction::None => CloseAction::None,
                     };
                     s.want_close = true;
@@ -1626,7 +1628,7 @@ fn click_button(s: &mut Session, idx: usize) {
         BtnAction::Record => {
             if let Some(sel) = s.sel {
                 s.size_open = false;
-                s.action = CloseAction::Record(sel);
+                s.action = CloseAction::Record(sel, false);
                 s.want_close = true;
             }
         }
@@ -1916,12 +1918,23 @@ unsafe extern "system" fn overlay_wndproc(
                     ));
                     crate::scroll::start(s.ox + sel.x, s.oy + sel.y, sel.w, sel.h);
                 }
-                CloseAction::Record(sel) => {
+                CloseAction::Record(sel, gif) => {
                     crate::log(&format!(
-                        "overlay -> record {}x{} at ({},{})",
-                        sel.w, sel.h, sel.x, sel.y
+                        "overlay -> record{} {}x{} at ({},{})",
+                        if gif { " (gif)" } else { "" },
+                        sel.w,
+                        sel.h,
+                        sel.x,
+                        sel.y
                     ));
-                    crate::record::start(IRect::new(s.ox + sel.x, s.oy + sel.y, sel.w, sel.h));
+                    crate::record::start(
+                        IRect::new(s.ox + sel.x, s.oy + sel.y, sel.w, sel.h),
+                        if gif {
+                            Some(crate::record::RecordFormat::Gif)
+                        } else {
+                            None
+                        },
+                    );
                 }
                 CloseAction::Ocr(sel) => {
                     let ir = tiny_skia::IntRect::from_ltrb(sel.x, sel.y, sel.right(), sel.bottom());

@@ -39,6 +39,8 @@ pub struct CliOptions {
     pub encoder: Option<String>,
     /// Recording constant QP (0 = disable, 1-51 = constant QP value).
     pub qp: Option<u32>,
+    /// Recording container: "mp4" | "gif"; None = follow config.
+    pub record_format: Option<String>,
     pub help: bool,
     pub version: bool,
 }
@@ -56,6 +58,7 @@ impl Default for CliOptions {
             duration: None,
             encoder: None,
             qp: None,
+            record_format: None,
             help: false,
             version: false,
         }
@@ -85,6 +88,9 @@ pub struct RunOptions {
     pub encoder: Option<String>,
     /// Recording constant QP override (0 = disable, 1-51).
     pub qp: Option<u32>,
+    /// Recording container override: `Some(true)` = GIF, `Some(false)` = MP4,
+    /// `None` = follow config.
+    pub gif: Option<bool>,
 }
 
 impl From<&CliOptions> for RunOptions {
@@ -102,6 +108,7 @@ impl From<&CliOptions> for RunOptions {
             record_secs: o.duration.unwrap_or(0),
             encoder: o.encoder.clone(),
             qp: o.qp,
+            gif: o.record_format.as_deref().map(|f| f == "gif"),
         }
     }
 }
@@ -122,8 +129,10 @@ pub fn usage() -> &'static str {
       --primary           不弹覆盖层，直接截取主显示器
       --region            交互框选（默认）
       --scroll            交互框选后自动开始长截图（滚动拼接）；Enter/✓ 完成，Esc/✕ 取消
-      --record            交互框选后开始录屏（H.264 MP4，仅画面无声音）；Enter/✓ 完成，Esc/✕ 取消
-      --fps <N>           录屏帧率（默认 20，范围 5–60）
+      --record            交互框选后开始录屏（默认 H.264 MP4，仅画面无声音）；Enter/✓ 完成，Esc/✕ 取消
+      --gif               录屏输出 GIF（等价于 --record --format gif；默认 10fps）
+      --format <FMT>      录屏格式：mp4（默认）| gif
+      --fps <N>           录屏帧率（MP4 默认 20，GIF 默认 10 且上限 30；范围 5–60）
       --duration <SEC>    录屏时长上限（秒，0 = 不限）；到点自动保存
       --encoder <MODE>    录屏编码器：auto（默认，优先使用硬件编码器，画质更好）| software（强制软件编码）
       --qp <N>            录屏恒定 QP（1–51，默认 10，越小越清晰/体积越大；0 = 关闭恒定 QP）
@@ -182,6 +191,14 @@ fn parse_encoder(s: &str) -> Result<String, String> {
     }
 }
 
+fn parse_format(s: &str) -> Result<String, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mp4" | "video" => Ok("mp4".to_string()),
+        "gif" | "animation" => Ok("gif".to_string()),
+        _ => Err(format!("无效的录屏格式: {s}（可选 mp4 / gif）")),
+    }
+}
+
 fn parse_qp(s: &str) -> Result<u32, String> {
     let n: u32 = s.parse().map_err(|_| format!("无效的 QP 值: {s}"))?;
     if n > 51 {
@@ -213,6 +230,7 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
             "--region" => o.mode = Mode::Region,
             "--scroll" => o.mode = Mode::Scroll,
             "--record" => o.mode = Mode::Record,
+            "--gif" => o.record_format = Some("gif".to_string()),
             "--ocr" => o.ocr = true,
             "--pin" => o.pin = true,
             "--mode" => {
@@ -243,6 +261,10 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                 let v = take_value(args, &mut i, "--qp")?;
                 o.qp = Some(parse_qp(&v)?);
             }
+            "--format" => {
+                let v = take_value(args, &mut i, "--format")?;
+                o.record_format = Some(parse_format(&v)?);
+            }
             _ => {
                 if let Some(v) = a.strip_prefix("--output=") {
                     if v.is_empty() {
@@ -272,12 +294,18 @@ pub fn parse(args: &[String]) -> Result<CliOptions, String> {
                     o.encoder = Some(parse_encoder(v)?);
                 } else if let Some(v) = a.strip_prefix("--qp=") {
                     o.qp = Some(parse_qp(v)?);
+                } else if let Some(v) = a.strip_prefix("--format=") {
+                    o.record_format = Some(parse_format(v)?);
                 } else {
                     return Err(format!("未知参数: {a}"));
                 }
             }
         }
         i += 1;
+    }
+    // `--gif` / `--format gif` on its own implies recording mode.
+    if o.record_format.as_deref() == Some("gif") && o.mode == Mode::Region {
+        o.mode = Mode::Record;
     }
     // Reject the same output path being given twice with different meanings is
     // unnecessary; last one wins, which is what the loop above already does.
@@ -317,6 +345,7 @@ mod tests {
                 record_secs: 0,
                 encoder: None,
                 qp: None,
+                gif: None,
             }
         );
     }
@@ -424,6 +453,32 @@ mod tests {
         assert_eq!(o.qp, Some(51));
         assert!(p(&["--qp", "52"]).is_err());
         assert!(p(&["--qp", "abc"]).is_err());
+
+        // GIF output: --gif implies record mode, --format overrides, invalid rejected.
+        let o = p(&["--gif", "--output", "a.gif"]).unwrap();
+        assert_eq!(o.mode, Mode::Record);
+        assert_eq!(o.record_format.as_deref(), Some("gif"));
+        assert_eq!(o.output, Some(PathBuf::from("a.gif")));
+        let run = RunOptions::from(&o);
+        assert!(run.record);
+        assert_eq!(run.gif, Some(true));
+
+        let o = p(&["--format", "gif"]).unwrap();
+        assert_eq!(o.mode, Mode::Record);
+        assert_eq!(RunOptions::from(&o).gif, Some(true));
+
+        let o = p(&["--record", "--format=mp4"]).unwrap();
+        assert_eq!(o.mode, Mode::Record);
+        assert_eq!(o.record_format.as_deref(), Some("mp4"));
+        assert_eq!(RunOptions::from(&o).gif, Some(false));
+
+        let o = p(&["--record"]).unwrap();
+        assert_eq!(o.record_format, None);
+        assert_eq!(RunOptions::from(&o).gif, None);
+
+        assert!(p(&["--format", "webp"]).is_err());
+        assert!(p(&["--format"]).is_err());
+        assert!(p(&["--format=avi"]).is_err());
 
         // bounds
         assert!(p(&["--fps", "4"]).is_err());

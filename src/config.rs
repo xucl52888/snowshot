@@ -26,6 +26,10 @@ pub struct Config {
     /// Screen recorder constant QP (1-51, default 10); 0 disables constant QP
     /// and falls back to plain bitrate-based rate control.
     pub record_qp: u32,
+    /// Screen recorder container: "mp4" (default) or "gif".
+    pub record_format: String,
+    /// Frame rate used for GIF recordings (5-30, default 10).
+    pub record_gif_fps: u32,
 }
 
 impl Default for Config {
@@ -39,6 +43,8 @@ impl Default for Config {
             history_limit: 30,
             record_encoder: "auto".to_string(),
             record_qp: 10,
+            record_format: "mp4".to_string(),
+            record_gif_fps: 10,
         }
     }
 }
@@ -59,6 +65,13 @@ pub fn parse(text: &str) -> Config {
             };
             if c.record_qp > 51 {
                 c.record_qp = 10;
+            }
+            c.record_format = match c.record_format.trim().to_ascii_lowercase().as_str() {
+                "gif" | "animation" => "gif".to_string(),
+                _ => "mp4".to_string(),
+            };
+            if !(5..=30).contains(&c.record_gif_fps) {
+                c.record_gif_fps = 10;
             }
             c
         })
@@ -193,6 +206,20 @@ mod tests {
         assert_eq!(parse(r#"{ "record_qp": 22 }"#).record_qp, 22);
         assert_eq!(parse(r#"{ "record_qp": 51 }"#).record_qp, 51);
         assert_eq!(parse(r#"{ "record_qp": 52 }"#).record_qp, 10);
+    }
+
+    #[test]
+    fn record_format_and_gif_fps_are_normalised() {
+        assert_eq!(parse("{}").record_format, "mp4");
+        assert_eq!(parse("{}").record_gif_fps, 10);
+        assert_eq!(parse(r#"{ "record_format": "GIF" }"#).record_format, "gif");
+        assert_eq!(parse(r#"{ "record_format": "mp4" }"#).record_format, "mp4");
+        assert_eq!(parse(r#"{ "record_format": "webp" }"#).record_format, "mp4");
+        assert_eq!(parse(r#"{ "record_gif_fps": 15 }"#).record_gif_fps, 15);
+        assert_eq!(parse(r#"{ "record_gif_fps": 30 }"#).record_gif_fps, 30);
+        assert_eq!(parse(r#"{ "record_gif_fps": 31 }"#).record_gif_fps, 10);
+        assert_eq!(parse(r#"{ "record_gif_fps": 4 }"#).record_gif_fps, 10);
+        assert_eq!(parse(r#"{ "record_gif_fps": 0 }"#).record_gif_fps, 10);
     }
 
     #[test]

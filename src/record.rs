@@ -1,7 +1,8 @@
 //! Screen recording (video only, no audio): GDI region capture on a worker
-//! thread → BT.709 limited-range NV12 conversion → Media Foundation SinkWriter
-//! (H.264 + MP4). A floating control bar shows elapsed time and offers
-//! pause / finish / cancel; a red 4px frame marks the captured region.
+//! thread → either BT.709 limited-range NV12 conversion → Media Foundation
+//! SinkWriter (H.264 + MP4), or the built-in animated GIF encoder (`gif.rs`).
+//! A floating control bar shows elapsed time and offers pause / finish /
+//! cancel; a red 4px frame marks the captured region.
 //!
 //! Threading: the capture + encode loop runs on its own thread with COM MTA;
 //! the UI thread only paints the bar, polls keys and receives the final result
@@ -27,20 +28,87 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, EndPaint, HBRUSH, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-    OPENFILENAMEW,
+    CommDlgExtendedError, GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::capture;
 use crate::geom::IRect;
+use crate::gif;
 use crate::render;
 use crate::theme;
 
 pub const DEFAULT_FPS: u32 = 20;
 pub const MIN_FPS: u32 = 5;
 pub const MAX_FPS: u32 = 60;
+/// Default frame rate for GIF recordings (GIF delays are 10ms quantised and
+/// colour quantisation costs CPU per frame, so 10fps is a good default).
+pub const DEFAULT_GIF_FPS: u32 = 10;
+/// Upper bound for GIF frame rate (players clamp delays below 2cs anyway).
+pub const MAX_GIF_FPS: u32 = 30;
+
+/// Container written by the recorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordFormat {
+    /// H.264 + MP4 via Media Foundation.
+    Mp4,
+    /// Animated GIF via the built-in encoder (no audio, 256-colour palette).
+    Gif,
+}
+
+impl RecordFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            RecordFormat::Mp4 => "mp4",
+            RecordFormat::Gif => "gif",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RecordFormat::Mp4 => "MP4",
+            RecordFormat::Gif => "GIF",
+        }
+    }
+}
+
+/// Decide the recording container: an explicit request (tray "录制 GIF" or
+/// `--gif` / `--format`) wins, otherwise the config default.
+fn resolve_format(force: Option<RecordFormat>, run_gif: Option<bool>, cfg_format: &str) -> RecordFormat {
+    if let Some(f) = force {
+        return f;
+    }
+    if let Some(gif) = run_gif {
+        return if gif { RecordFormat::Gif } else { RecordFormat::Mp4 };
+    }
+    if cfg_format.eq_ignore_ascii_case("gif") {
+        RecordFormat::Gif
+    } else {
+        RecordFormat::Mp4
+    }
+}
+
+/// Frame rate: explicit `--fps` first, then the format's configured default;
+/// GIF recordings are capped at `MAX_GIF_FPS`.
+fn resolve_fps(run_fps: Option<u32>, format: RecordFormat, cfg_gif_fps: u32) -> u32 {
+    let default = match format {
+        RecordFormat::Mp4 => DEFAULT_FPS,
+        RecordFormat::Gif => {
+            if (MIN_FPS..=MAX_GIF_FPS).contains(&cfg_gif_fps) {
+                cfg_gif_fps
+            } else {
+                DEFAULT_GIF_FPS
+            }
+        }
+    };
+    let fps = run_fps.unwrap_or(default).clamp(MIN_FPS, MAX_FPS);
+    match format {
+        RecordFormat::Mp4 => fps,
+        RecordFormat::Gif => fps.min(MAX_GIF_FPS),
+    }
+}
 
 const BAR_W: i32 = 480;
 const BAR_H: i32 = 44;
@@ -204,6 +272,7 @@ struct WorkerResult {
     bytes: u64,
     error: Option<String>,
     path: PathBuf,
+    format: RecordFormat,
 }
 
 struct RecordSpec {
@@ -217,6 +286,8 @@ struct RecordSpec {
     prefer_hardware: bool,
     /// Constant QP (1-51) for the encoder; 0 disables constant QP.
     qp: u32,
+    /// Output container / encoder (MP4 H.264 or animated GIF).
+    format: RecordFormat,
 }
 
 /// Build a `VT_UI4` VARIANT for ICodecAPI::SetValue.
@@ -413,6 +484,9 @@ impl Drop for MfGuard {
 const MF_VERSION: u32 = 0x0002_0070; // MF_SDK_VERSION (2) << 16 | MF_API_VERSION (0x70)
 
 fn worker_inner(spec: &RecordSpec, ctl: &WorkerControl) -> Result<u32, String> {
+    if spec.format == RecordFormat::Gif {
+        return gif_worker(spec, ctl);
+    }
     let com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() });
     let _ = &com;
     unsafe {
@@ -549,9 +623,119 @@ fn worker_inner(spec: &RecordSpec, ctl: &WorkerControl) -> Result<u32, String> {
     Ok(frames)
 }
 
+/// GIF branch of the recorder: same capture pacing / pause / duration logic as
+/// the MP4 worker, but frames go straight into the built-in GIF encoder
+/// (BGRA DIB → RGBA via `render::swap_rb` → diff + palette + LZW). No COM or
+/// Media Foundation is initialised on this path.
+fn gif_worker(spec: &RecordSpec, ctl: &WorkerControl) -> Result<u32, String> {
+    let w = spec.region.w as usize;
+    let h = spec.region.h as usize;
+    let fps = spec.fps.max(1) as i64;
+    // Slot time in centiseconds (GIF delay unit), rounded to nearest.
+    let cs_of = |slot: i64| -> u32 { ((slot as i128 * 100 + fps as i128 / 2) / fps as i128) as u32 };
+    let mut writer = gif::create(&spec.output, w, h)?;
+    let mut cap = capture::CaptureSurface::new(w as i32, h as i32)?;
+    let mut frame = vec![0u8; w * h * 4];
+    let mut have_prev = false;
+    let mut frames: u32 = 0;
+    let mut next_slot: i64 = 0;
+    let mut fails: u32 = 0;
+    let mut captures: u32 = 0;
+    let mut images: u32 = 0;
+    let mut us_cap: u128 = 0;
+    let mut us_enc: u128 = 0;
+
+    let start = Instant::now();
+    let mut paused_total = Duration::ZERO;
+    let mut pause_since: Option<Instant> = None;
+
+    loop {
+        if ctl.cancel.load(Ordering::Relaxed) || ctl.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if ctl.paused.load(Ordering::Relaxed) {
+            if pause_since.is_none() {
+                pause_since = Some(Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+        if let Some(ps) = pause_since.take() {
+            paused_total += ps.elapsed();
+        }
+        let active = start.elapsed().saturating_sub(paused_total);
+        if spec.max_secs > 0 && active.as_secs_f64() >= spec.max_secs as f64 {
+            break;
+        }
+
+        let elapsed_ns = active.as_nanos() as i128;
+        let due_slot = (elapsed_ns * fps as i128 / 1_000_000_000) as i64;
+        if due_slot < next_slot {
+            let due_ns = next_slot as i128 * 1_000_000_000 / fps as i128;
+            let wait_ns = (due_ns - elapsed_ns).max(0) as u64;
+            std::thread::sleep(Duration::from_nanos(wait_ns.min(40_000_000)));
+            continue;
+        }
+
+        let r = spec.region;
+        let t_cap = Instant::now();
+        if let Err(e) = cap.grab(r.x, r.y) {
+            fails += 1;
+            if fails >= 8 {
+                return Err(format!("抓屏失败: {e}"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        fails = 0;
+        captures += 1;
+        us_cap += t_cap.elapsed().as_micros();
+
+        // DIB is BGRA; swap R/B (AVX2/SSE2) into the RGBA frame the GIF
+        // encoder diffs against its previous frame.
+        render::swap_rb(cap.bytes(), &mut frame);
+
+        // Same constant-rate policy as MP4: missed slots repeat the previous
+        // picture (the open GIF frame simply lasts longer).
+        let target_slot = if have_prev {
+            due_slot.min(next_slot + fps * 2)
+        } else {
+            0
+        };
+        for s in next_slot..target_slot {
+            writer.hold(cs_of(s));
+            frames += 1;
+        }
+        let t_enc = Instant::now();
+        if writer.add_frame(&frame, cs_of(target_slot))? {
+            images += 1;
+        }
+        us_enc += t_enc.elapsed().as_micros();
+        frames += 1;
+        next_slot = target_slot + 1;
+        have_prev = true;
+    }
+
+    let c = captures.max(1) as u128;
+    crate::log(&format!(
+        "gif pacing: frames={frames} captures={captures} images={images} avg_ms cap={:.1} enc={:.1}",
+        us_cap as f64 / c as f64 / 1000.0,
+        us_enc as f64 / c as f64 / 1000.0,
+    ));
+    if ctl.cancel.load(Ordering::Relaxed) {
+        // Leave the partial file for the UI thread to delete.
+        drop(writer);
+        return Ok(frames);
+    }
+    let end_cs = cs_of(frames as i64);
+    writer.finish(end_cs)?;
+    Ok(frames)
+}
+
 fn worker_entry(spec: RecordSpec, ctl: Arc<WorkerControl>, tx: Sender<WorkerResult>) {
     let path = spec.output.clone();
     let fps = spec.fps.max(1);
+    let format = spec.format;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_inner(&spec, &ctl)));
     let cancelled = ctl.cancel.load(Ordering::Relaxed);
     let res = match result {
@@ -570,6 +754,7 @@ fn worker_entry(spec: RecordSpec, ctl: Arc<WorkerControl>, tx: Sender<WorkerResu
                 bytes,
                 error,
                 path: path.clone(),
+                format,
             }
         }
         Ok(Err(e)) => WorkerResult {
@@ -579,6 +764,7 @@ fn worker_entry(spec: RecordSpec, ctl: Arc<WorkerControl>, tx: Sender<WorkerResu
             bytes: 0,
             error: Some(e),
             path: path.clone(),
+            format,
         },
         Err(_) => WorkerResult {
             cancelled,
@@ -587,6 +773,7 @@ fn worker_entry(spec: RecordSpec, ctl: Arc<WorkerControl>, tx: Sender<WorkerResu
             bytes: 0,
             error: Some("录制线程异常退出".to_string()),
             path: path.clone(),
+            format,
         },
     };
     let _ = tx.send(res);
@@ -655,6 +842,7 @@ struct RecordSession {
     bar: HWND,
     edges: [HWND; 4],
     output: PathBuf,
+    format: RecordFormat,
     max_secs: u32,
     start: Instant,
     paused_total: Duration,
@@ -763,7 +951,7 @@ fn redraw_bar(s: &mut RecordSession) {
         )
     } else if s.max_secs > 0 {
         (
-            "录制中".to_string(),
+            s.format.label().to_string() + " 录制中",
             format!(
                 "{} / {}",
                 fmt_elapsed(elapsed),
@@ -772,7 +960,11 @@ fn redraw_bar(s: &mut RecordSession) {
             theme::TEXT_PRIMARY,
         )
     } else {
-        ("录制中".to_string(), fmt_elapsed(elapsed), theme::TEXT_PRIMARY)
+        (
+            s.format.label().to_string() + " 录制中",
+            fmt_elapsed(elapsed),
+            theme::TEXT_PRIMARY,
+        )
     };
     let limit = (s.btn_pause.x - 32 - 10).max(20);
     let lw = render::draw_text_clipped(
@@ -958,6 +1150,7 @@ fn on_tick(s: &mut RecordSession, done: &mut Option<WorkerResult>) -> bool {
                 bytes: 0,
                 error: Some("录制线程意外退出".to_string()),
                 path: s.output.clone(),
+                format: s.format,
             });
             return true;
         }
@@ -1011,8 +1204,14 @@ fn end_session(res: WorkerResult) {
             .path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("Record_{}.mp4", capture::timestamp_name()));
-        let picked = ask_save_path(crate::controller_hwnd(), &dir, &name);
+            .unwrap_or_else(|| {
+                format!(
+                    "Record_{}.{}",
+                    capture::timestamp_name(),
+                    res.format.ext()
+                )
+            });
+        let picked = ask_save_path(crate::controller_hwnd(), &dir, &name, res.format);
         let cancelled = picked.is_none();
         let dest = picked.unwrap_or_else(|| unique_destination(&dir, &name));
         crate::log(&format!(
@@ -1037,15 +1236,21 @@ fn end_session(res: WorkerResult) {
         res.path.clone()
     };
     crate::log(&format!(
-        "record done {} frames {} ms {:.1} KB path={}",
+        "record done {} frames {} ms {:.1} KB format={} path={}",
         res.frames,
         res.duration_ms,
         res.bytes as f64 / 1024.0,
+        res.format.label(),
         final_path.display()
     ));
     if !run.cli {
+        let title = if res.format == RecordFormat::Gif {
+            "RustShot GIF 录制完成"
+        } else {
+            "RustShot 录屏完成"
+        };
         crate::tray_notify(
-            "RustShot 录屏完成",
+            title,
             &format!(
                 "{}（{:.1} 秒，{:.1} MB）",
                 final_path.display(),
@@ -1059,7 +1264,12 @@ fn end_session(res: WorkerResult) {
 
 /// Modal "save recording as" dialog with the configured screenshot folder as
 /// the starting directory. Returns `None` when the user cancels.
-fn ask_save_path(owner: HWND, default_dir: &Path, file_name: &str) -> Option<PathBuf> {
+fn ask_save_path(
+    owner: HWND,
+    default_dir: &Path,
+    file_name: &str,
+    format: RecordFormat,
+) -> Option<PathBuf> {
     // Hand the dialog a full initial path: with only a bare file name the
     // Vista-style dialog may ignore lpstrInitialDir and fall back to Desktop.
     let full_s = default_dir
@@ -1068,13 +1278,15 @@ fn ask_save_path(owner: HWND, default_dir: &Path, file_name: &str) -> Option<Pat
         .replace('/', "\\");
     let mut file: Vec<u16> = full_s.encode_utf16().collect();
     file.resize(1024, 0);
-    let filter: Vec<u16> = "MP4 视频\0*.mp4\0所有文件\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter_s = match format {
+        RecordFormat::Gif => "GIF 图片\0*.gif\0所有文件\0*.*\0\0",
+        RecordFormat::Mp4 => "MP4 视频\0*.mp4\0所有文件\0*.*\0\0",
+    };
+    let filter: Vec<u16> = filter_s.encode_utf16().collect();
     let title = wide("保存录屏");
     let dir_s = default_dir.to_string_lossy().replace('/', "\\");
     let dir_w = wide(&dir_s);
-    let ext = wide("mp4");
+    let ext = wide(format.ext());
     let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = owner;
@@ -1087,12 +1299,16 @@ fn ask_save_path(owner: HWND, default_dir: &Path, file_name: &str) -> Option<Pat
     ofn.lpstrDefExt = ext.as_ptr();
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
     if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        let err = unsafe { CommDlgExtendedError() };
+        if err != 0 {
+            crate::log(&format!("record: save dialog failed, CommDlgExtendedError=0x{err:08X}"));
+        }
         return None;
     }
     let end = file.iter().position(|&u| u == 0).unwrap_or(0);
     let mut path = PathBuf::from(String::from_utf16_lossy(&file[..end]));
     if path.extension().is_none() {
-        path.set_extension("mp4");
+        path.set_extension(format.ext());
     }
     Some(path)
 }
@@ -1206,7 +1422,8 @@ unsafe extern "system" fn bar_wndproc(
 }
 
 /// Start recording the given screen region (virtual-screen pixels).
-pub fn start(region: IRect) {
+/// `force_format` overrides the CLI/config choice (tray "录制 GIF" entry).
+pub fn start(region: IRect, force_format: Option<RecordFormat>) {
     if is_active() {
         crate::log("record: already active");
         return;
@@ -1218,10 +1435,12 @@ pub fn start(region: IRect) {
     };
     let run = crate::run_opts();
     let cfg = crate::CONFIG.get().cloned().unwrap_or_default();
-    let fps = run.fps.unwrap_or(DEFAULT_FPS).clamp(MIN_FPS, MAX_FPS);
+    let format = resolve_format(force_format, run.gif, &cfg.record_format);
+    let fps = resolve_fps(run.fps, format, cfg.record_gif_fps);
     let auto_name = format!(
-        "{}.mp4",
-        capture::timestamp_name().replacen("Shot_", "Record_", 1)
+        "Record_{}.{}",
+        capture::timestamp_name().replacen("Shot_", "", 1),
+        format.ext()
     );
     // Tray / GUI recordings are written to a temporary working file first and
     // moved to the location the user picks in the save dialog after stopping.
@@ -1291,6 +1510,7 @@ pub fn start(region: IRect) {
         bitrate: spec_bitrate,
         prefer_hardware,
         qp,
+        format,
     };
     let ctl_worker = Arc::clone(&ctl);
     std::thread::spawn(move || worker_entry(spec, ctl_worker, tx));
@@ -1354,6 +1574,7 @@ pub fn start(region: IRect) {
             bar,
             edges,
             output: output.clone(),
+            format,
             max_secs: run.record_secs,
             start: Instant::now(),
             paused_total: Duration::ZERO,
@@ -1385,11 +1606,12 @@ pub fn start(region: IRect) {
         }
     });
     crate::log(&format!(
-        "record start region {}x{} at ({},{}) fps={} max_secs={} bitrate={} qp={} encoder={} out={}",
+        "record start region {}x{} at ({},{}) format={} fps={} max_secs={} bitrate={} qp={} encoder={} out={}",
         region.w,
         region.h,
         region.x,
         region.y,
+        format.label(),
         fps,
         run.record_secs,
         spec_bitrate,
@@ -1587,6 +1809,37 @@ mod tests {
         std::fs::write(dir.join("out_2.mp4"), b"x").unwrap();
         assert_eq!(unique_destination(&dir, "out.mp4"), dir.join("out_3.mp4"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_resolution_precedence() {
+        // Tray "录制 GIF" overrides everything.
+        assert_eq!(resolve_format(Some(RecordFormat::Gif), Some(false), "mp4"), RecordFormat::Gif);
+        assert_eq!(resolve_format(Some(RecordFormat::Mp4), Some(true), "gif"), RecordFormat::Mp4);
+        // CLI flag overrides config.
+        assert_eq!(resolve_format(None, Some(true), "mp4"), RecordFormat::Gif);
+        assert_eq!(resolve_format(None, Some(false), "gif"), RecordFormat::Mp4);
+        // Config decides when nothing is forced; unknown values mean MP4.
+        assert_eq!(resolve_format(None, None, "gif"), RecordFormat::Gif);
+        assert_eq!(resolve_format(None, None, "GIF"), RecordFormat::Gif);
+        assert_eq!(resolve_format(None, None, "mp4"), RecordFormat::Mp4);
+        assert_eq!(resolve_format(None, None, "bogus"), RecordFormat::Mp4);
+        assert_eq!(RecordFormat::Gif.ext(), "gif");
+        assert_eq!(RecordFormat::Mp4.ext(), "mp4");
+    }
+
+    #[test]
+    fn fps_defaults_and_gif_cap() {
+        assert_eq!(resolve_fps(None, RecordFormat::Mp4, 10), DEFAULT_FPS);
+        assert_eq!(resolve_fps(None, RecordFormat::Gif, 10), DEFAULT_GIF_FPS);
+        assert_eq!(resolve_fps(None, RecordFormat::Gif, 15), 15);
+        assert_eq!(resolve_fps(Some(24), RecordFormat::Gif, 10), 24);
+        // GIF is capped at 30fps, explicit higher values included.
+        assert_eq!(resolve_fps(Some(60), RecordFormat::Gif, 10), MAX_GIF_FPS);
+        assert_eq!(resolve_fps(None, RecordFormat::Gif, 99), DEFAULT_GIF_FPS);
+        assert_eq!(resolve_fps(Some(60), RecordFormat::Mp4, 10), 60);
+        // Config out-of-range values fall back to the default.
+        assert_eq!(resolve_fps(None, RecordFormat::Gif, 1), DEFAULT_GIF_FPS);
     }
 
     #[test]
