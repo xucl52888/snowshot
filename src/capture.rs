@@ -115,10 +115,10 @@ pub fn capture_screen(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>, String>
     }
 }
 
-/// Reusable GDI capture surface for the recorder: one memory DC with a
-/// 32bpp top-down DIB section selected, so each frame is just a single
-/// `BitBlt` into the DIB (no CreateDIBSection/GetDIBits copies or per-frame
-/// allocations). `bytes()` exposes BGRA data, stride = width * 4.
+/// Reusable GDI capture surface for the recorder and scrolling capture: one
+/// memory DC with a 32bpp top-down DIB section selected, so each frame is just
+/// a single `BitBlt` into the DIB (no CreateDIBSection/GetDIBits copies or
+/// per-frame allocations). `bytes()` exposes BGRA data, stride = width * 4.
 pub struct CaptureSurface {
     screen_dc: HDC,
     mem_dc: HDC,

@@ -12,8 +12,10 @@
 use std::cell::RefCell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::*;
@@ -1101,6 +1103,154 @@ impl Stitcher {
 }
 
 // ---------------------------------------------------------------------------
+// Capture worker: grabs and stitches off the UI thread
+// ---------------------------------------------------------------------------
+
+/// One stitched frame's outcome, handed from the capture worker to the UI.
+#[derive(Clone, Copy, Debug)]
+struct FrameOutcome {
+    res: FrameResult,
+    moved: usize,
+    height: usize,
+}
+
+enum WorkerMsg {
+    Frame(FrameOutcome),
+    Failed(String),
+}
+
+/// Background capture loop. Keeping GDI capture + pixel matching here means
+/// the control-bar timer only drains results, so large regions never stall the
+/// window, the auto-scroll pulse or the hover animations.
+struct ScrollWorker {
+    handle: Option<JoinHandle<Stitcher>>,
+    stop: Arc<AtomicBool>,
+    msgs: Arc<Mutex<Vec<WorkerMsg>>>,
+    w: usize,
+    h: usize,
+    max_h: usize,
+}
+
+impl ScrollWorker {
+    fn spawn(region: IRect, stitcher: Stitcher, w: usize, h: usize, max_h: usize) -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let msgs: Arc<Mutex<Vec<WorkerMsg>>> = Arc::new(Mutex::new(Vec::new()));
+        let (stop_w, msgs_w) = (stop.clone(), msgs.clone());
+        let handle = thread::Builder::new()
+            .name("rustshot-scroll".into())
+            .spawn(move || worker_loop(region, stitcher, &stop_w, &msgs_w))
+            .ok()?;
+        Some(Self {
+            handle: Some(handle),
+            stop,
+            msgs,
+            w,
+            h,
+            max_h,
+        })
+    }
+
+    /// Take all pending messages (non-blocking).
+    fn drain(&self) -> Vec<WorkerMsg> {
+        let mut g = match self.msgs.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *g)
+    }
+
+    /// Stop the worker, wait for an in-flight capture to finish, and take back
+    /// the stitcher (or an empty one if the thread could not complete).
+    fn shutdown(&mut self) -> Stitcher {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            if let Ok(st) = handle.join() {
+                return st;
+            }
+            crate::log("scroll worker: thread panicked, canvas lost");
+        }
+        Stitcher::new(self.w, self.h, self.max_h)
+    }
+}
+
+fn worker_loop(
+    region: IRect,
+    mut stitcher: Stitcher,
+    stop: &AtomicBool,
+    msgs: &Mutex<Vec<WorkerMsg>>,
+) -> Stitcher {
+    let push = |m: WorkerMsg| {
+        if let Ok(mut g) = msgs.lock() {
+            g.push(m);
+        }
+    };
+    let mut cap = match capture::CaptureSurface::new(region.w, region.h) {
+        Ok(c) => c,
+        Err(e) => {
+            push(WorkerMsg::Failed(format!("抓屏初始化失败: {e}")));
+            return stitcher;
+        }
+    };
+    let mut frame = vec![0u8; region.w as usize * region.h as usize * 4];
+    let mut fails = 0u32;
+    let period = Duration::from_millis(TICK_MS as u64);
+    // First slot matches the old SetTimer cadence (fires one period after start).
+    let mut next_due = Instant::now() + period;
+    loop {
+        // Sleep until the next slot in short slices so shutdown is prompt.
+        while !stop.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if now >= next_due {
+                break;
+            }
+            thread::sleep((next_due - now).min(Duration::from_millis(4)));
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let t0 = Instant::now();
+        if let Err(e) = cap.grab(region.x, region.y) {
+            fails += 1;
+            crate::log(&format!("scroll capture failed: {e}"));
+            if fails >= MAX_FAILS {
+                push(WorkerMsg::Failed(e));
+                break;
+            }
+        } else {
+            fails = 0;
+            // The DIB is BGRA; swap R/B (AVX2/SSE2) into the RGBA frame buffer
+            // the stitcher expects.
+            render::swap_rb(cap.bytes(), &mut frame);
+            let res = stitcher.push_frame(&frame);
+            let outcome = FrameOutcome {
+                res,
+                moved: stitcher.last_moved_px(),
+                height: stitcher.height(),
+            };
+            if std::env::var_os("RUSTSHOT_DBG").is_some() {
+                crate::log(&format!(
+                    "scroll worker: frame {:?} height={} moved={} take_ms={:.2}",
+                    res,
+                    outcome.height,
+                    outcome.moved,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+            push(WorkerMsg::Frame(outcome));
+            if matches!(res, FrameResult::Full) {
+                break;
+            }
+        }
+        next_due += period;
+        let now = Instant::now();
+        if next_due < now {
+            next_due = now;
+        }
+    }
+    stitcher
+}
+
+// ---------------------------------------------------------------------------
 // Control bar / edge windows
 // ---------------------------------------------------------------------------
 
@@ -1180,7 +1330,9 @@ struct ScrollSession {
     bar: HWND,
     edges: [HWND; 4],
     region: IRect,
-    stitcher: Stitcher,
+    worker: ScrollWorker,
+    /// Latest stitched canvas height reported by the worker.
+    height: usize,
     frame: Pixmap,
     present: Vec<u8>,
     status: String,
@@ -1188,7 +1340,6 @@ struct ScrollSession {
     hover: Option<usize>,
     hover_amt: [f32; 3],
     ui_last: Instant,
-    fails: u32,
     btn_auto: IRect,
     btn_finish: IRect,
     btn_cancel: IRect,
@@ -1499,7 +1650,7 @@ fn toggle_auto(s: &mut ScrollSession) {
         s.auto_on = false;
         s.auto_done = false;
         let _ = unsafe { KillTimer(s.bar, AUTO_TIMER_ID) };
-        s.status = format!("自动滚动已暂停 · 已拼接 {} px", s.stitcher.height());
+        s.status = format!("自动滚动已暂停 · 已拼接 {} px", s.height);
         s.warn = false;
         redraw_bar(s);
         crate::log("scroll auto: stopped");
@@ -1524,7 +1675,7 @@ fn toggle_auto(s: &mut ScrollSession) {
     let target = auto_target_px_per_sec(s);
     s.auto_pulse_interval_ms =
         (1000.0 * assumed / target).clamp(AUTO_MIN_INTERVAL_MS, AUTO_MAX_INTERVAL_MS);
-    s.status = format!("自动滚动中 · 已拼接 {} px", s.stitcher.height());
+    s.status = format!("自动滚动中 · 已拼接 {} px", s.height);
     s.warn = false;
     redraw_bar(s);
     let _ = unsafe { SetTimer(s.bar, AUTO_TIMER_ID, AUTO_TICK_MS, None) };
@@ -1593,7 +1744,7 @@ fn auto_pulse_tick(s: &mut ScrollSession) {
                 crate::log("scroll auto: no movement, reached bottom");
                 s.auto_done = true;
                 s.auto_on = false;
-                s.status = format!("已滚动到底部 · 正在完成 · {} px", s.stitcher.height());
+                s.status = format!("已滚动到底部 · 正在完成 · {} px", s.height);
                 s.warn = false;
                 redraw_bar(s);
                 let _ = unsafe { KillTimer(s.bar, AUTO_TIMER_ID) };
@@ -1606,7 +1757,7 @@ fn auto_pulse_tick(s: &mut ScrollSession) {
                 s.auto_stall_since = None;
                 s.warn = true;
                 s.status =
-                    format!("自动滚动已停止，请手动滚动或按 Enter 完成 · {} px", s.stitcher.height());
+                    format!("自动滚动已停止，请手动滚动或按 Enter 完成 · {} px", s.height);
                 redraw_bar(s);
                 let _ = unsafe { KillTimer(s.bar, AUTO_TIMER_ID) };
                 return;
@@ -1647,67 +1798,71 @@ fn tick(s: &mut ScrollSession, decision: &mut Option<bool>) {
         *decision = Some(true);
         return;
     }
-    let r = s.region;
-    match capture::capture_screen(r.x, r.y, r.w, r.h) {
-        Ok(frame) => {
-            s.fails = 0;
-            let res = s.stitcher.push_frame(&frame);
-            let now = Instant::now();
-            let moved = s.stitcher.last_moved_px();
-            match res {
-                FrameResult::Unchanged | FrameResult::Blank | FrameResult::First => {}
-                _ => s.auto_last_change = now,
-            }
-            if moved > 0 {
-                s.auto_last_motion = now;
-                s.auto_moved_px += moved as f64;
-                s.auto_total_moved += moved as f64;
-            }
-            let height = s.stitcher.height();
-            let auto = s.auto_on;
-            let prefix = if auto { "自动滚动中" } else { "滚动截图中" };
-            let (status, warn) = match res {
-                FrameResult::First => (format!("{prefix} · 已拼接 {height} px"), false),
-                FrameResult::Unchanged => {
-                    if auto {
-                        (s.status.clone(), s.warn)
-                    } else {
-                        (format!("等待滚动 · 已拼接 {height} px"), false)
-                    }
-                }
-                FrameResult::Down(n) | FrameResult::Up(n) => {
-                    if n > 0 || auto {
-                        (format!("{prefix} · 已拼接 {height} px"), false)
-                    } else {
-                        (format!("回看已截区域 · 已拼接 {height} px"), false)
-                    }
-                }
-                FrameResult::TooFast => {
-                    if auto {
-                        s.auto_pulse_interval_ms = (s.auto_pulse_interval_ms * 1.25)
-                            .clamp(AUTO_MIN_INTERVAL_MS, AUTO_MAX_INTERVAL_MS);
-                        (format!("自动滚动过快，正在减速 · {height} px"), true)
-                    } else {
-                        (format!("滚动过快，请放慢一点 · {height} px"), true)
-                    }
-                }
-                FrameResult::Blank => (format!("画面缺少细节，无法对齐 · {height} px"), true),
-                FrameResult::Full => {
+    // Drain every frame the capture worker produced since the last tick.
+    let msgs = s.worker.drain();
+    if !msgs.is_empty() {
+        let now = Instant::now();
+        for msg in msgs {
+            match msg {
+                WorkerMsg::Failed(e) => {
+                    crate::log(&format!("scroll worker failed: {e}"));
                     *decision = Some(true);
                     return;
                 }
-            };
-            if status != s.status || warn != s.warn {
-                s.status = status;
-                s.warn = warn;
-                need_redraw = true;
-            }
-        }
-        Err(e) => {
-            s.fails += 1;
-            crate::log(&format!("scroll capture failed: {e}"));
-            if s.fails >= MAX_FAILS {
-                *decision = Some(true);
+                WorkerMsg::Frame(o) => {
+                    s.height = o.height;
+                    match o.res {
+                        FrameResult::Unchanged | FrameResult::Blank | FrameResult::First => {}
+                        _ => s.auto_last_change = now,
+                    }
+                    if o.moved > 0 {
+                        s.auto_last_motion = now;
+                        s.auto_moved_px += o.moved as f64;
+                        s.auto_total_moved += o.moved as f64;
+                    }
+                    if matches!(o.res, FrameResult::Full) {
+                        *decision = Some(true);
+                        return;
+                    }
+                    let height = o.height;
+                    let auto = s.auto_on;
+                    let prefix = if auto { "自动滚动中" } else { "滚动截图中" };
+                    let (status, warn) = match o.res {
+                        FrameResult::First => (format!("{prefix} · 已拼接 {height} px"), false),
+                        FrameResult::Unchanged => {
+                            if auto {
+                                (s.status.clone(), s.warn)
+                            } else {
+                                (format!("等待滚动 · 已拼接 {height} px"), false)
+                            }
+                        }
+                        FrameResult::Down(n) | FrameResult::Up(n) => {
+                            if n > 0 || auto {
+                                (format!("{prefix} · 已拼接 {height} px"), false)
+                            } else {
+                                (format!("回看已截区域 · 已拼接 {height} px"), false)
+                            }
+                        }
+                        FrameResult::TooFast => {
+                            if auto {
+                                s.auto_pulse_interval_ms = (s.auto_pulse_interval_ms * 1.25)
+                                    .clamp(AUTO_MIN_INTERVAL_MS, AUTO_MAX_INTERVAL_MS);
+                                (format!("自动滚动过快，正在减速 · {height} px"), true)
+                            } else {
+                                (format!("滚动过快，请放慢一点 · {height} px"), true)
+                            }
+                        }
+                        FrameResult::Blank => {
+                            (format!("画面缺少细节，无法对齐 · {height} px"), true)
+                        }
+                        FrameResult::Full => unreachable!("handled above"),
+                    };
+                    if status != s.status || warn != s.warn {
+                        s.status = status;
+                        s.warn = warn;
+                        need_redraw = true;
+                    }
+                }
             }
         }
     }
@@ -1717,9 +1872,12 @@ fn tick(s: &mut ScrollSession, decision: &mut Option<bool>) {
 }
 
 fn end_session(ok: bool) {
-    let Some(s) = SCROLL.with(|c| c.borrow_mut().take()) else {
+    let Some(mut s) = SCROLL.with(|c| c.borrow_mut().take()) else {
         return;
     };
+    // Stop the capture worker first and collect the stitched canvas (joins
+    // within one frame period).
+    let stitcher = s.worker.shutdown();
     unsafe {
         KillTimer(s.bar, TIMER_ID);
         KillTimer(s.bar, AUTO_TIMER_ID);
@@ -1736,15 +1894,15 @@ fn end_session(ok: bool) {
     if !ok {
         crate::log(&format!(
             "scroll cancelled at {}x{}",
-            s.stitcher.width(),
-            s.stitcher.height()
+            stitcher.width(),
+            stitcher.height()
         ));
         crate::cli_finished(crate::cli::EXIT_CANCELLED);
         return;
     }
     let cfg = crate::CONFIG.get().cloned().unwrap_or_default();
-    let (w, h) = (s.stitcher.width(), s.stitcher.height());
-    let Some(pix) = render::pixmap_from_rgba(s.stitcher.canvas(), w as u32, h as u32) else {
+    let (w, h) = (stitcher.width(), stitcher.height());
+    let Some(pix) = render::pixmap_from_rgba(stitcher.canvas(), w as u32, h as u32) else {
         crate::log("scroll: invalid stitched image");
         crate::cli_finished(crate::cli::EXIT_FAILED);
         return;
@@ -1945,12 +2103,25 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             crate::log("scroll: failed to create control bar");
             return;
         }
+        let Some(worker) =
+            ScrollWorker::spawn(region, stitcher, rw as usize, rh as usize, max_h)
+        else {
+            crate::log("scroll: failed to start capture worker");
+            for e in edges {
+                if !e.is_null() {
+                    DestroyWindow(e);
+                }
+            }
+            DestroyWindow(bar);
+            return;
+        };
         let now = Instant::now();
         let session = ScrollSession {
             bar,
             edges,
             region,
-            stitcher,
+            worker,
+            height: 0,
             frame,
             present: Vec::new(),
             status: "滚动截图中 · 开始滚动页面".to_string(),
@@ -1958,7 +2129,6 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             hover: None,
             hover_amt: [0.0; 3],
             ui_last: now,
-            fails: 0,
             btn_auto,
             btn_finish,
             btn_cancel,
@@ -2085,6 +2255,57 @@ mod tests {
         assert_eq!(st.push_frame(&view(&document, w, h, 280)), FrameResult::Down(10));
         assert_eq!(st.height(), 400);
         assert_eq!(st.canvas(), document.as_slice());
+    }
+
+    #[test]
+    fn stitcher_moves_to_another_thread() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Stitcher>();
+        let (w, h) = (48, 120);
+        let document = doc(w, 400);
+        let mut st = Stitcher::new(w, h, 2000);
+        assert_eq!(st.push_frame(&view(&document, w, h, 0)), FrameResult::First);
+        // The capture worker owns the stitcher on its own thread.
+        let handle = std::thread::spawn(move || {
+            let r = st.push_frame(&view(&document, w, h, 60));
+            (r, st.height(), st.last_moved_px())
+        });
+        let (r, height, moved) = handle.join().unwrap();
+        assert_eq!(r, FrameResult::Down(60));
+        assert_eq!((height, moved), (180, 60));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_scroll_capture() {
+        // Old per-frame capture (allocating CreateDIBSection + GetDIBits) vs
+        // the worker's reusable CaptureSurface + vectorised BGRA->RGBA.
+        for (w, h) in [(500usize, 320usize), (1000, 800), (1600, 1000), (1920, 1080)] {
+            let (x, y) = (100, 100);
+            let n = 10;
+            let mut cap = capture::CaptureSurface::new(w as i32, h as i32).unwrap();
+            let mut frame = vec![0u8; w * h * 4];
+            let _ = cap.grab(x, y);
+            render::swap_rb(cap.bytes(), &mut frame);
+            let _ = capture::capture_screen(x, y, w as i32, h as i32).unwrap();
+            let t0 = Instant::now();
+            for _ in 0..n {
+                let _ = capture::capture_screen(x, y, w as i32, h as i32).unwrap();
+            }
+            let old_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                cap.grab(x, y).unwrap();
+                render::swap_rb(cap.bytes(), &mut frame);
+            }
+            let new_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                render::swap_rb(cap.bytes(), &mut frame);
+            }
+            let swap_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("scroll {w}x{h}: old_capture={old_ms:.2}ms new_capture+swap={new_ms:.2}ms (swap={swap_ms:.2}ms)");
+        }
     }
 
     #[test]

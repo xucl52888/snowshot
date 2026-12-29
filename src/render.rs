@@ -2206,8 +2206,10 @@ pub fn to_bgra_rect_packed(pix: &Pixmap, buf: &mut Vec<u8>, rect: &IRect) -> (i3
     (x0, y0, rw as i32, rh as i32)
 }
 
-/// R/B swap + opaque alpha for a byte span whose length is a multiple of 4.
-fn swap_rb(src: &[u8], dst: &mut [u8]) {
+/// R/B swap + opaque alpha for a byte span whose length is a multiple of 4
+/// (AVX2 / SSE2 fast paths). Also used by the scrolling-capture worker to turn
+/// a GDI DIB (BGRA) frame into the RGBA buffer the stitcher works with.
+pub fn swap_rb(src: &[u8], dst: &mut [u8]) {
     debug_assert_eq!(src.len(), dst.len());
     debug_assert_eq!(src.len() % 4, 0);
     let n = src.len();
