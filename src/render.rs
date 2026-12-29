@@ -1109,13 +1109,6 @@ pub fn draw_selection_chrome(pix: &mut Pixmap, sel: &IRect, show_handles: bool) 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BtnAction {
     Tool(Tool),
-    /// Palette chip inside the colour popup panel.
-    Color(usize),
-    /// Toolbar button showing the current colour; opens the palette panel.
-    ColorOpen,
-    WidthOpen,
-    /// Stroke-width chip inside the width popup panel.
-    Width(usize),
     Undo,
     Redo,
     Scroll,
@@ -1123,15 +1116,8 @@ pub enum BtnAction {
     Record,
     RecordGif,
     Pin,
-    Finish,
     Cancel,
-}
-
-/// Which popup panel is currently open under the toolbar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelKind {
-    Width,
-    Color,
+    Finish,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1144,34 +1130,44 @@ pub struct Btn {
 pub struct Toolbar {
     pub pill: IRect,
     pub buttons: Vec<Btn>,
-    /// X centres of the 1px dividers between button groups.
+    /// X centres of the full-height 1px dividers between button groups.
     pub separators: Vec<f32>,
 }
 
-/// Popup row of stroke-width choices anchored to the toolbar.
-#[derive(Clone, Debug)]
-pub struct Panel {
-    pub rect: IRect,
-    pub buttons: Vec<Btn>,
-}
-
 const TB_BTN: i32 = 36;
-/// Gap between button groups; a 1px divider sits in the middle.
-const TB_GAP: i32 = 15;
+/// Spacing between button groups; a full-height 1px divider sits in the middle.
+const TB_GAP: i32 = 14;
 const TB_H: i32 = 48;
 const TB_PAD: i32 = 8;
-const PANEL_BTN: i32 = 42;
-const PANEL_H: i32 = 44;
+
+/// Persistent style bar under the toolbar: stroke widths + palette.
+pub const STYLE_H: i32 = 40;
+const STYLE_PAD: i32 = 10;
+const STYLE_W_SLOT: i32 = 28;
+const STYLE_C_SLOT: i32 = 30;
+const STYLE_SWATCH: f32 = 20.0;
+const STYLE_DIV_GAP: i32 = 8;
+
+/// Hit target inside the style bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleHit {
+    Width(usize),
+    Color(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct StyleBar {
+    pub bar: IRect,
+    pub widths: Vec<IRect>,
+    pub colors: Vec<IRect>,
+    pub divider_x: f32,
+}
 
 pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
     let n_tools = Tool::ALL.len() as i32;
-    let content_w = n_tools * TB_BTN
-        + TB_GAP
-        + TB_BTN // current colour button (opens the palette panel)
-        + TB_GAP
-        + 3 * TB_BTN // width, undo, redo
-        + TB_GAP
-        + 7 * TB_BTN; // scroll, ocr, record, gif, pin, finish, cancel
+    let n_util = 4; // scroll, ocr, record, gif
+    let n_actions = 5; // undo, redo, pin, cancel, finish
+    let content_w = n_tools * TB_BTN + TB_GAP + n_util * TB_BTN + TB_GAP + n_actions * TB_BTN;
     let pill_w = content_w + TB_PAD * 2;
 
     // Prefer below the selection; flip above when there is no room.
@@ -1208,27 +1204,23 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
         *x += TB_GAP;
     };
 
-    // Drawing tools.
+    // Group 1: drawing tools.
     for t in Tool::ALL {
         push(&mut buttons, TB_BTN, BtnAction::Tool(t), &mut x);
     }
     group_gap(&mut x, &mut separators);
-    // Current colour (opens the palette panel).
-    push(&mut buttons, TB_BTN, BtnAction::ColorOpen, &mut x);
-    group_gap(&mut x, &mut separators);
-    // Stroke width, undo / redo.
-    push(&mut buttons, TB_BTN, BtnAction::WidthOpen, &mut x);
-    push(&mut buttons, TB_BTN, BtnAction::Undo, &mut x);
-    push(&mut buttons, TB_BTN, BtnAction::Redo, &mut x);
-    group_gap(&mut x, &mut separators);
-    // Output actions.
+    // Group 2: capture utilities.
     push(&mut buttons, TB_BTN, BtnAction::Scroll, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Ocr, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Record, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::RecordGif, &mut x);
+    group_gap(&mut x, &mut separators);
+    // Group 3: history + output actions.
+    push(&mut buttons, TB_BTN, BtnAction::Undo, &mut x);
+    push(&mut buttons, TB_BTN, BtnAction::Redo, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Pin, &mut x);
-    push(&mut buttons, TB_BTN, BtnAction::Finish, &mut x);
     push(&mut buttons, TB_BTN, BtnAction::Cancel, &mut x);
+    push(&mut buttons, TB_BTN, BtnAction::Finish, &mut x);
 
     Toolbar {
         pill,
@@ -1241,75 +1233,64 @@ pub fn hit_toolbar(tb: &Toolbar, px: i32, py: i32) -> Option<usize> {
     tb.buttons.iter().position(|b| b.rect.contains(px, py))
 }
 
-pub fn layout_width_panel(tb: &Toolbar, screen_w: i32, screen_h: i32) -> Panel {
-    let n = STROKE_WIDTHS.len() as i32;
-    let w = n * PANEL_BTN + 12;
-    // Above the toolbar by default, below it when the top is too tight.
-    let mut y = tb.pill.y - 8 - PANEL_H;
+/// Style bar sits right under the toolbar (left-aligned with it), flipping
+/// above the toolbar when the bottom of the screen is too tight.
+pub fn layout_style_bar(tb: &Toolbar, screen_w: i32, screen_h: i32) -> StyleBar {
+    let widths_n = STROKE_WIDTHS.len() as i32;
+    let colors_n = crate::model::PALETTE.len() as i32;
+    let w = STYLE_PAD * 2
+        + widths_n * STYLE_W_SLOT
+        + STYLE_DIV_GAP * 2
+        + 1
+        + colors_n * STYLE_C_SLOT;
+    let mut y = tb.pill.bottom() + 8;
+    if y + STYLE_H > screen_h - 6 {
+        y = tb.pill.y - 8 - STYLE_H;
+    }
     if y < 6 {
-        y = tb.pill.y + tb.pill.h + 8;
+        y = 6;
     }
-    if y + PANEL_H > screen_h - 6 {
-        y = (screen_h - 6 - PANEL_H).max(6);
-    }
-    // Right-aligned under the width button, kept on screen.
-    let mut x = tb.pill.x + tb.pill.w - w - 4;
+    let mut x = tb.pill.x;
     if x + w > screen_w - 6 {
         x = screen_w - 6 - w;
     }
     if x < 6 {
         x = 6;
     }
-    let rect = IRect::new(x, y, w, PANEL_H);
-    let mut buttons = Vec::new();
-    let by = y + (PANEL_H - 34) / 2;
-    for i in 0..STROKE_WIDTHS.len() {
-        buttons.push(Btn {
-            rect: IRect::new(x + 6 + i as i32 * PANEL_BTN, by, PANEL_BTN - 2, 34),
-            action: BtnAction::Width(i),
-        });
+    let bar = IRect::new(x, y, w, STYLE_H);
+    let sy = y + (STYLE_H - 32) / 2;
+    let mut widths = Vec::new();
+    let mut colors = Vec::new();
+    let mut cx = x + STYLE_PAD;
+    for _ in 0..widths_n {
+        widths.push(IRect::new(cx, sy, STYLE_W_SLOT, 32));
+        cx += STYLE_W_SLOT;
     }
-    Panel { rect, buttons }
+    let divider_x = cx as f32 + STYLE_DIV_GAP as f32 + 0.5;
+    cx += STYLE_DIV_GAP * 2 + 1;
+    for _ in 0..colors_n {
+        colors.push(IRect::new(cx, sy, STYLE_C_SLOT, 32));
+        cx += STYLE_C_SLOT;
+    }
+    StyleBar {
+        bar,
+        widths,
+        colors,
+        divider_x,
+    }
 }
 
-/// Palette popup panel: the six palette colours in a row, centred above the
-/// toolbar's colour button (flips below when there is no room on top).
-pub fn layout_color_panel(
-    tb: &Toolbar,
-    screen_w: i32,
-    screen_h: i32,
-    anchor_x: i32,
-) -> Panel {
-    let n = crate::model::PALETTE.len() as i32;
-    let w = n * PANEL_BTN + 12;
-    let mut y = tb.pill.y - 8 - PANEL_H;
-    if y < 6 {
-        y = tb.pill.y + tb.pill.h + 8;
+pub fn hit_style_bar(sb: &StyleBar, px: i32, py: i32) -> Option<StyleHit> {
+    if !sb.bar.contains(px, py) {
+        return None;
     }
-    if y + PANEL_H > screen_h - 6 {
-        y = (screen_h - 6 - PANEL_H).max(6);
+    if let Some(i) = sb.widths.iter().position(|r| r.contains(px, py)) {
+        return Some(StyleHit::Width(i));
     }
-    let mut x = anchor_x - w / 2;
-    if x + w > screen_w - 6 {
-        x = screen_w - 6 - w;
+    if let Some(i) = sb.colors.iter().position(|r| r.contains(px, py)) {
+        return Some(StyleHit::Color(i));
     }
-    if x < 6 {
-        x = 6;
-    }
-    let rect = IRect::new(x, y, w, PANEL_H);
-    let mut buttons = Vec::new();
-    let by = y + (PANEL_H - 34) / 2;
-    for i in 0..crate::model::PALETTE.len() {
-        buttons.push(Btn {
-            rect: IRect::new(x + 6 + i as i32 * PANEL_BTN, by, PANEL_BTN - 2, 34),
-            action: BtnAction::Color(i),
-        });
-    }
-    Panel { rect, buttons }
-}
-
-pub fn hit_panel(panel: &Panel, px: i32, py: i32) -> Option<usize> {
-    panel.buttons.iter().position(|b| b.rect.contains(px, py))
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,7 +1428,9 @@ pub fn layout_prop_bar(
     let (y, tip_down, tip_y) = if above_y >= 6 {
         (above_y, true, (above_y + PROP_H) as f32 + 5.0)
     } else {
-        let below = (tb.pill.bottom() + 6).min((screen_h - 6 - PROP_H).max(6));
+        // Skip past the persistent style bar that sits under the toolbar.
+        let below =
+            (tb.pill.bottom() + 8 + STYLE_H + 6).min((screen_h - 6 - PROP_H).max(6));
         (below, false, below as f32 - 5.0)
     };
     let mut x = anchor_x - w / 2;
@@ -1632,11 +1615,14 @@ pub struct ToolbarFx<'a> {
     pub lift: f32,
 }
 
-pub fn draw_width_panel(
+/// Draw the persistent style bar: stroke-width dots | divider | colour tiles.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_style_bar(
     pix: &mut Pixmap,
-    panel: &Panel,
-    current_width: f32,
-    hover: &[f32],
+    sb: &StyleBar,
+    stroke_width: f32,
+    color_idx: usize,
+    hover_amt: &[f32],
     appear: f32,
     lift: f32,
 ) {
@@ -1644,165 +1630,132 @@ pub fn draw_width_panel(
     if a <= 0.0 {
         return;
     }
-    let p = &panel.rect;
+    let dy = lift;
+    let p = &sb.bar;
     draw_panel(
         pix,
         p.x as f32,
-        p.y as f32 + lift,
+        p.y as f32 + dy,
         p.w as f32,
         p.h as f32,
         theme::RADIUS_PANEL,
         a,
     );
-    for (i, btn) in panel.buttons.iter().enumerate() {
-        let r = &btn.rect;
+    fill_round_rect(
+        pix,
+        sb.divider_x - 0.5,
+        p.y as f32 + (p.h as f32 - 18.0) / 2.0 + dy,
+        1.0,
+        18.0,
+        0.5,
+        theme::with_alpha(theme::DIVIDER, a),
+    );
+    let hot_at = |i: usize| hover_amt.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+
+    // Stroke width dots: growing size, selected one tinted with the accent.
+    for (i, r) in sb.widths.iter().enumerate() {
         let cx = r.x as f32 + r.w as f32 / 2.0;
-        let cy = r.y as f32 + r.h as f32 / 2.0 + lift;
+        let cy = r.y as f32 + r.h as f32 / 2.0 + dy;
         let w = STROKE_WIDTHS[i.min(STROKE_WIDTHS.len() - 1)];
-        let selected = (w - current_width).abs() < 0.25;
-        let hot = hover.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let selected = (w - stroke_width).abs() < 0.25;
+        let hot = hot_at(i);
         if hot > 0.01 && !selected {
             fill_round_rect(
                 pix,
-                r.x as f32 + 1.0,
-                r.y as f32 + 1.0 + lift,
-                r.w as f32 - 2.0,
+                r.x as f32 + 2.0,
+                r.y as f32 + 1.0 + dy,
+                r.w as f32 - 4.0,
                 r.h as f32 - 2.0,
                 8.0,
-                [255, 255, 255, (24.0 * hot * a).round() as u8],
+                [255, 255, 255, (22.0 * hot * a).round() as u8],
             );
         }
+        let radius = (1.8 + w * 0.62).clamp(2.8, 6.8);
+        if selected {
+            fill_circle(
+                pix,
+                cx,
+                cy,
+                radius + 3.6,
+                theme::with_alpha(theme::ACCENT, 0.22 * a),
+            );
+        }
+        let base = if selected {
+            theme::mix(theme::ACCENT, theme::ACCENT_BRIGHT, hot)
+        } else {
+            theme::mix([136, 140, 152, 255], [255, 255, 255, 255], hot)
+        };
+        fill_circle(pix, cx, cy, radius, theme::with_alpha(base, a));
+    }
+
+    // Colour swatches: rounded squares; the current colour sits in a tile.
+    let base_idx = sb.widths.len();
+    for (i, r) in sb.colors.iter().enumerate() {
+        let cx = r.x as f32 + r.w as f32 / 2.0;
+        let cy = r.y as f32 + r.h as f32 / 2.0 + dy;
+        let selected = i == color_idx;
+        let hot = hot_at(base_idx + i);
+        let c = crate::model::PALETTE[i.min(crate::model::PALETTE.len() - 1)];
         if selected {
             fill_round_rect(
                 pix,
-                r.x as f32 + 1.0,
-                r.y as f32 + 1.0 + lift,
-                r.w as f32 - 2.0,
-                r.h as f32 - 2.0,
-                8.0,
-                theme::with_alpha(theme::ACCENT_SOFT, a),
+                cx - 13.0,
+                cy - 13.0,
+                26.0,
+                26.0,
+                6.0,
+                theme::with_alpha([255, 255, 255, 28], a),
             );
             stroke_round_rect(
                 pix,
-                r.x as f32 + 1.5,
-                r.y as f32 + 1.5 + lift,
-                r.w as f32 - 3.0,
-                r.h as f32 - 3.0,
-                7.5,
+                cx - 12.5,
+                cy - 12.5,
+                25.0,
+                25.0,
+                5.5,
                 1.0,
-                theme::with_alpha(theme::ACCENT_RING, a),
+                theme::with_alpha([255, 255, 255, 44], a),
+            );
+        } else if hot > 0.01 {
+            fill_round_rect(
+                pix,
+                cx - 12.0,
+                cy - 12.0,
+                24.0,
+                24.0,
+                6.0,
+                [255, 255, 255, (24.0 * hot * a).round() as u8],
             );
         }
-        let bar_w = (r.w as f32 * 0.58).max(12.0);
-        let h = w.min(r.h as f32 - 12.0);
-        let bar = if selected {
-            theme::ACCENT_BRIGHT
-        } else {
-            theme::mix([226, 229, 238, 255], [255, 255, 255, 255], hot)
-        };
+        let half = STYLE_SWATCH / 2.0 + 0.6 * hot;
         fill_round_rect(
             pix,
-            cx - bar_w / 2.0,
-            cy - h / 2.0,
-            bar_w,
-            h,
-            h / 2.0,
-            theme::with_alpha(bar, a),
+            cx - half,
+            cy - half,
+            half * 2.0,
+            half * 2.0,
+            4.4,
+            [0, 0, 0, (72.0 * a) as u8],
+        );
+        let inner = half - 1.0;
+        fill_round_rect(
+            pix,
+            cx - inner,
+            cy - inner,
+            inner * 2.0,
+            inner * 2.0,
+            3.6,
+            theme::with_alpha(c, a),
         );
     }
 }
 
-/// Draw the palette popup panel with circular swatches.
-pub fn draw_color_panel(
-    pix: &mut Pixmap,
-    panel: &Panel,
-    current_color: usize,
-    hover: &[f32],
-    appear: f32,
-    lift: f32,
-) {
-    let a = appear.clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return;
-    }
-    let p = &panel.rect;
-    draw_panel(
-        pix,
-        p.x as f32,
-        p.y as f32 + lift,
-        p.w as f32,
-        p.h as f32,
-        theme::RADIUS_PANEL,
-        a,
-    );
-    for (i, btn) in panel.buttons.iter().enumerate() {
-        let r = &btn.rect;
-        let cx = r.x as f32 + r.w as f32 / 2.0;
-        let cy = r.y as f32 + r.h as f32 / 2.0 + lift;
-        let selected = i == current_color;
-        let hot = hover.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        let color = crate::model::PALETTE[i.min(crate::model::PALETTE.len() - 1)];
-        if hot > 0.01 && !selected {
-            fill_round_rect(
-                pix,
-                r.x as f32 + 1.0,
-                r.y as f32 + 1.0 + lift,
-                r.w as f32 - 2.0,
-                r.h as f32 - 2.0,
-                8.0,
-                [255, 255, 255, (24.0 * hot * a).round() as u8],
-            );
-        }
-        if selected {
-            fill_round_rect(
-                pix,
-                r.x as f32 + 1.0,
-                r.y as f32 + 1.0 + lift,
-                r.w as f32 - 2.0,
-                r.h as f32 - 2.0,
-                8.0,
-                theme::with_alpha(theme::ACCENT_SOFT, a),
-            );
-            stroke_round_rect(
-                pix,
-                r.x as f32 + 1.5,
-                r.y as f32 + 1.5 + lift,
-                r.w as f32 - 3.0,
-                r.h as f32 - 3.0,
-                7.5,
-                1.0,
-                theme::with_alpha(theme::ACCENT_RING, a),
-            );
-        }
-        let radius = 7.6 + 0.9 * hot;
-        fill_circle(pix, cx, cy, radius + 1.4, [0, 0, 0, (104.0 * a) as u8]);
-        fill_circle(pix, cx, cy, radius, theme::with_alpha(color, a));
-        if let Some(path) = PathBuilder::from_circle(cx, cy, (radius - 0.4).max(1.0)) {
-            stroke_round_poly(pix, &path, 0.8, [0, 0, 0, (70.0 * a) as u8]);
-        }
-        if selected {
-            if let Some(path) = PathBuilder::from_circle(cx, cy, radius + 3.4) {
-                stroke_round_poly(
-                    pix,
-                    &path,
-                    1.8,
-                    theme::with_alpha([255, 255, 255, 245], a),
-                );
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn draw_toolbar(
     pix: &mut Pixmap,
     tb: &Toolbar,
     active_tool: Tool,
-    color_idx: usize,
-    stroke_width: f32,
     can_undo: bool,
     can_redo: bool,
-    open_panel: Option<PanelKind>,
     fx: &ToolbarFx,
 ) {
     let a = fx.appear.clamp(0.0, 1.0);
@@ -1821,13 +1774,14 @@ pub fn draw_toolbar(
         a,
     );
 
+    // Full-height group dividers.
     for sx in &tb.separators {
         fill_round_rect(
             pix,
             *sx - 0.5,
-            p.y as f32 + (p.h as f32 - 18.0) / 2.0 + dy,
+            p.y as f32 + 0.5 + dy,
             1.0,
-            18.0,
+            p.h as f32 - 1.0,
             0.5,
             theme::with_alpha(theme::DIVIDER, a),
         );
@@ -1868,8 +1822,6 @@ pub fn draw_toolbar(
         let is_tool = matches!(btn.action, BtnAction::Tool(_));
         let selected = match btn.action {
             BtnAction::Tool(t) => t == active_tool,
-            BtnAction::WidthOpen => open_panel == Some(PanelKind::Width),
-            BtnAction::ColorOpen => open_panel == Some(PanelKind::Color),
             _ => false,
         };
         let hot = if disabled {
@@ -1878,8 +1830,7 @@ pub fn draw_toolbar(
             fx.hover.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)
         };
         let pressed = fx.pressed == Some(i) && !disabled;
-        let circular = matches!(btn.action, BtnAction::Finish | BtnAction::Cancel);
-        if !circular && (hot > 0.01 || pressed) {
+        if hot > 0.01 || pressed {
             let alpha = ((26.0 * hot + if pressed { 20.0 } else { 0.0 }) * a).round().min(72.0) as u8;
             fill_round_rect(
                 pix,
@@ -1891,144 +1842,96 @@ pub fn draw_toolbar(
                 [255, 255, 255, alpha],
             );
         }
-        if selected && matches!(btn.action, BtnAction::WidthOpen | BtnAction::ColorOpen) {
-            fill_round_rect(
-                pix,
-                r.x as f32 + 2.0,
-                r.y as f32 + 2.0 + dy,
-                r.w as f32 - 4.0,
-                r.h as f32 - 4.0,
-                8.0,
-                theme::with_alpha(theme::ACCENT_SOFT, a),
-            );
-            stroke_round_rect(
-                pix,
-                r.x as f32 + 2.5,
-                r.y as f32 + 2.5 + dy,
-                r.w as f32 - 5.0,
-                r.h as f32 - 5.0,
-                7.5,
-                1.0,
-                theme::with_alpha(theme::ACCENT_RING, a),
-            );
-        }
-        let mut fg = if selected && is_tool {
-            theme::ACCENT_BRIGHT
-        } else {
-            theme::TEXT_PRIMARY
+        let fg_base = match btn.action {
+            BtnAction::Finish if pressed => theme::SUCCESS_BRIGHT,
+            BtnAction::Finish => theme::mix(theme::SUCCESS, theme::SUCCESS_BRIGHT, hot),
+            BtnAction::Cancel if pressed => theme::DANGER_BRIGHT,
+            BtnAction::Cancel => theme::mix(theme::DANGER, theme::DANGER_BRIGHT, hot),
+            _ if selected && is_tool => theme::mix(theme::ACCENT, theme::ACCENT_BRIGHT, 0.35 + 0.65 * hot),
+            _ => theme::mix(theme::TEXT_SECONDARY, [255, 255, 255, 255], hot),
         };
+        let mut fg = fg_base;
         if disabled {
-            fg = theme::with_alpha(fg, 0.36);
+            fg = theme::with_alpha(fg, 0.34);
         }
         fg = theme::with_alpha(fg, a);
-        draw_icon(
-            pix,
-            btn.action,
-            cx,
-            cy,
-            fg,
-            selected,
-            hot,
-            color_idx,
-            stroke_width,
-        );
+        let press_hot = if pressed { (hot + 0.35).min(1.0) } else { hot };
+        draw_icon(pix, btn.action, cx, cy, fg, press_hot);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_icon(
-    pix: &mut Pixmap,
-    action: BtnAction,
-    cx: f32,
-    cy: f32,
-    fg: [u8; 4],
-    selected: bool,
-    hot: f32,
-    color_idx: usize,
-    stroke_width: f32,
-) {
+fn draw_icon(pix: &mut Pixmap, action: BtnAction, cx: f32, cy: f32, fg: [u8; 4], hot: f32) {
     let fa = fg[3] as f32 / 255.0;
     match action {
         BtnAction::Tool(Tool::Select) => {
-            // pointer arrow with a crisp outline
             let pts = [
-                (cx - 5.6, cy - 7.6),
-                (cx - 5.6, cy + 6.2),
-                (cx - 1.9, cy + 2.8),
-                (cx + 0.7, cy + 8.1),
+                (cx - 5.4, cy - 7.4),
+                (cx - 5.4, cy + 6.4),
+                (cx - 1.8, cy + 2.9),
+                (cx + 0.8, cy + 8.0),
                 (cx + 3.0, cy + 7.0),
-                (cx + 0.3, cy + 1.8),
-                (cx + 4.8, cy + 1.4),
+                (cx + 0.4, cy + 1.9),
+                (cx + 4.9, cy + 1.5),
             ];
             fill_poly(pix, &pts, fg);
         }
         BtnAction::Tool(Tool::Rect) => {
-            if let Some(path) = rounded_rect_path(cx - 7.5, cy - 6.0, 15.0, 12.0, 2.6) {
+            if let Some(path) = rounded_rect_path(cx - 7.6, cy - 6.4, 15.2, 12.8, 1.8) {
                 stroke_round_poly(pix, &path, 1.7, fg);
             }
         }
         BtnAction::Tool(Tool::Ellipse) => {
-            if let Some(r) = frect(cx - 7.5, cy - 6.2, 15.0, 12.4) {
+            if let Some(r) = frect(cx - 7.4, cy - 7.4, 14.8, 14.8) {
                 if let Some(path) = PathBuilder::from_oval(r) {
                     stroke_round_poly(pix, &path, 1.7, fg);
                 }
             }
         }
         BtnAction::Tool(Tool::Line) => {
-            stroke_poly(pix, &[(cx - 6.8, cy + 6.8), (cx + 6.8, cy - 6.8)], false, 1.9, fg);
-            fill_circle(pix, cx - 6.8, cy + 6.8, 1.9, fg);
-            fill_circle(pix, cx + 6.8, cy - 6.8, 1.9, fg);
+            stroke_poly(pix, &[(cx - 6.4, cy + 6.4), (cx + 6.4, cy - 6.4)], false, 1.7, fg);
         }
         BtnAction::Tool(Tool::Arrow) => {
-            let (x0, y0) = (cx - 7.0, cy + 7.0);
-            let (x1, y1) = (cx + 7.5, cy - 7.5);
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let len = (dx * dx + dy * dy).sqrt();
-            let ux = dx / len;
-            let uy = dy / len;
-            let head_len = 7.5;
-            let head_half = 3.6;
-            let bx = x1 - ux * head_len;
-            let by = y1 - uy * head_len;
-            stroke_poly(pix, &[(x0, y0), (bx + ux * 1.0, by + uy * 1.0)], false, 1.8, fg);
-            fill_poly(
+            // diagonal shaft with an open chevron head (thin line style)
+            stroke_poly(pix, &[(cx - 6.4, cy + 6.4), (cx + 6.2, cy - 6.2)], false, 1.7, fg);
+            stroke_poly(
                 pix,
-                &[
-                    (x1, y1),
-                    (bx - uy * head_half, by + ux * head_half),
-                    (bx + uy * head_half, by - ux * head_half),
-                ],
+                &[(cx + 0.4, cy - 6.2), (cx + 6.2, cy - 6.2), (cx + 6.2, cy - 0.4)],
+                false,
+                1.7,
                 fg,
             );
         }
         BtnAction::Tool(Tool::Pen) => {
-            // S-shaped squiggle
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - 7.5, cy + 4.0);
-            pb.cubic_to(cx - 3.0, cy - 8.0, cx + 0.5, cy + 7.0, cx + 7.5, cy - 4.0);
-            if let Some(path) = pb.finish() {
-                stroke_round_poly(pix, &path, 1.9, fg);
-            }
+            // outlined diagonal pencil with ferrule line
+            let pts = [
+                (cx - 7.0, cy + 7.0),
+                (cx - 5.6, cy + 2.8),
+                (cx + 4.2, cy - 7.2),
+                (cx + 7.2, cy - 4.2),
+                (cx - 2.6, cy + 5.6),
+            ];
+            stroke_poly(pix, &pts, true, 1.6, fg);
+            stroke_poly(pix, &[(cx - 5.6, cy + 2.8), (cx - 2.6, cy + 5.6)], false, 1.5, fg);
         }
         BtnAction::Tool(Tool::Highlight) => {
-            // thick marker swash with a small nib
+            // outlined chisel marker + swash line underneath
+            let pts = [
+                (cx - 5.8, cy + 1.4),
+                (cx - 1.6, cy + 5.6),
+                (cx + 6.4, cy - 2.4),
+                (cx + 2.2, cy - 6.6),
+            ];
+            stroke_poly(pix, &pts, true, 1.6, fg);
             stroke_poly(
                 pix,
-                &[(cx - 6.5, cy + 5.0), (cx + 4.0, cy - 5.5)],
+                &[(cx - 6.8, cy + 7.4), (cx - 1.2, cy + 7.4)],
                 false,
-                5.6,
-                [255, 210, 70, (220.0 * fa) as u8],
-            );
-            fill_poly(
-                pix,
-                &[(cx + 7.8, cy - 7.8), (cx + 3.0, cy - 6.0), (cx + 6.0, cy - 3.2)],
-                fg,
+                2.2,
+                [fg[0], fg[1], fg[2], (fg[3] as f32 * 0.75) as u8],
             );
         }
         BtnAction::Tool(Tool::Mosaic) => {
-            // rounded 3x3 checkerboard
-            let (cell, step) = (4.6_f32, 5.5_f32);
+            let (cell, step) = (4.4_f32, 5.3_f32);
             let x0 = cx - step - cell * 0.5;
             let y0 = cy - step - cell * 0.5;
             for gy in 0..3 {
@@ -2040,7 +1943,7 @@ fn draw_icon(
                             y0 + gy as f32 * step,
                             cell,
                             cell,
-                            1.1,
+                            1.2,
                             fg,
                         );
                     }
@@ -2048,16 +1951,19 @@ fn draw_icon(
             }
         }
         BtnAction::Tool(Tool::Text) => {
-            fill_round_rect(pix, cx - 7.0, cy - 7.0, 14.0, 2.8, 1.2, fg);
-            fill_round_rect(pix, cx - 1.4, cy - 7.0, 2.8, 14.4, 1.2, fg);
+            // boxed T, matching the reference icon set
+            if let Some(path) = rounded_rect_path(cx - 7.8, cy - 7.8, 15.6, 15.6, 3.2) {
+                stroke_round_poly(pix, &path, 1.6, fg);
+            }
+            stroke_poly(pix, &[(cx - 4.0, cy - 3.4), (cx + 4.0, cy - 3.4)], false, 1.7, fg);
+            stroke_poly(pix, &[(cx, cy - 3.4), (cx, cy + 4.2)], false, 1.7, fg);
         }
         BtnAction::Tool(Tool::Number) => {
-            if let Some(path) = PathBuilder::from_circle(cx, cy, 8.0) {
-                stroke_round_poly(pix, &path, 1.7, fg);
+            if let Some(path) = PathBuilder::from_circle(cx, cy, 7.8) {
+                stroke_round_poly(pix, &path, 1.6, fg);
             }
-            let (ix, iy) = (cx.round(), cy.round());
-            fill_round_rect(pix, ix - 1.0, iy - 4.6, 2.0, 9.2, 1.0, fg);
-            fill_round_rect(pix, ix - 3.0, iy - 3.6, 2.2, 2.0, 1.0, fg);
+            stroke_poly(pix, &[(cx, cy - 4.4), (cx, cy + 4.4)], false, 1.7, fg);
+            stroke_poly(pix, &[(cx - 2.6, cy - 2.4), (cx, cy - 4.4)], false, 1.6, fg);
         }
         BtnAction::Tool(Tool::Eraser) => {
             let pts = [
@@ -2069,35 +1975,31 @@ fn draw_icon(
             stroke_poly(pix, &pts, true, 1.6, fg);
             stroke_poly(pix, &[(cx - 4.2, cy - 2.4), (cx + 4.0, cy + 2.6)], false, 1.6, fg);
         }
-        BtnAction::WidthOpen => {
-            let r = (1.5 + stroke_width * 0.55).clamp(2.0, 7.0);
-            fill_circle(pix, cx, cy, r, fg);
-            if let Some(path) = PathBuilder::from_circle(cx, cy, 9.2) {
-                stroke_round_poly(
-                    pix,
-                    &path,
-                    1.4,
-                    [fg[0], fg[1], fg[2], fg[3].min(150)],
-                );
-            }
-        }
-        BtnAction::Width(_) => {}
         BtnAction::Scroll => {
-            // tall page with a down arrow: scrolling / long screenshot
-            if let Some(path) = rounded_rect_path(cx - 6.5, cy - 8.0, 13.0, 16.0, 2.6) {
-                stroke_round_poly(pix, &path, 1.6, fg);
+            // dashed frame with a vertical double-headed arrow
+            if let Some(path) = rounded_rect_path(cx - 7.0, cy - 9.2, 14.0, 18.4, 4.2) {
+                stroke_dashed(pix, &path, 1.5, fg, &[2.6, 2.2]);
             }
-            stroke_poly(pix, &[(cx, cy - 3.2), (cx, cy + 3.4)], false, 1.7, fg);
-            fill_poly(
+            stroke_poly(pix, &[(cx, cy - 4.0), (cx, cy + 4.0)], false, 1.5, fg);
+            stroke_poly(
                 pix,
-                &[(cx, cy + 5.6), (cx - 3.2, cy + 1.8), (cx + 3.2, cy + 1.8)],
+                &[(cx - 2.3, cy - 1.7), (cx, cy - 4.3), (cx + 2.3, cy - 1.7)],
+                false,
+                1.5,
+                fg,
+            );
+            stroke_poly(
+                pix,
+                &[(cx - 2.3, cy + 1.7), (cx, cy + 4.3), (cx + 2.3, cy + 1.7)],
+                false,
+                1.5,
                 fg,
             );
         }
         BtnAction::Ocr => {
-            // scan corner brackets around the letter A
-            let c = 7.4_f32;
-            let l = 3.4_f32;
+            // scan corner brackets around the character 文
+            let c = 7.7_f32;
+            let l = 3.3_f32;
             for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 let px = cx + sx * c;
                 let py = cy + sy * c;
@@ -2105,35 +2007,35 @@ fn draw_icon(
                     pix,
                     &[(px - sx * l, py), (px, py), (px, py - sy * l)],
                     false,
-                    1.4,
+                    1.5,
                     fg,
                 );
             }
-            stroke_poly(
-                pix,
-                &[(cx - 3.6, cy + 3.8), (cx, cy - 3.8), (cx + 3.6, cy + 3.8)],
-                false,
-                1.5,
-                fg,
-            );
-            stroke_poly(pix, &[(cx - 1.9, cy + 1.1), (cx + 1.9, cy + 1.1)], false, 1.4, fg);
+            if let Some(m) = text::rasterize_semibold("文", 9.6) {
+                let tx = (cx - m.width as f32 / 2.0).round() as i32;
+                let ty = (cy - m.height as f32 / 2.0).round() as i32;
+                blend_mask(pix, &m, tx, ty, fg);
+            }
         }
         BtnAction::Record => {
-            // video camera: rounded body + lens wedge
-            fill_round_rect(pix, cx - 8.5, cy - 5.0, 12.5, 10.0, 2.8, fg);
-            fill_poly(
+            // outlined video camera body + lens wedge
+            if let Some(path) = rounded_rect_path(cx - 8.6, cy - 5.2, 12.0, 10.4, 2.6) {
+                stroke_round_poly(pix, &path, 1.6, fg);
+            }
+            stroke_poly(
                 pix,
                 &[
-                    (cx + 4.8, cy - 1.9),
-                    (cx + 8.8, cy - 4.4),
-                    (cx + 8.8, cy + 4.4),
-                    (cx + 4.8, cy + 1.9),
+                    (cx + 3.5, cy - 2.0),
+                    (cx + 7.8, cy - 4.6),
+                    (cx + 7.8, cy + 4.6),
+                    (cx + 3.5, cy + 2.0),
                 ],
+                false,
+                1.6,
                 fg,
             );
         }
         BtnAction::RecordGif => {
-            // video frame outline with a "GIF" wordmark inside
             if let Some(path) = rounded_rect_path(cx - 11.5, cy - 7.5, 23.0, 15.0, 4.0) {
                 stroke_round_poly(pix, &path, 1.5, fg);
             }
@@ -2148,77 +2050,62 @@ fn draw_icon(
             }
         }
         BtnAction::Pin => {
-            // pushpin: head bar, tapered body, needle
-            fill_round_rect(pix, cx - 6.0, cy - 7.0, 12.0, 2.6, 1.2, fg);
-            fill_poly(
-                pix,
-                &[
-                    (cx - 3.6, cy - 4.8),
-                    (cx + 3.6, cy - 4.8),
-                    (cx + 1.6, cy + 1.2),
-                    (cx - 1.6, cy + 1.2),
-                ],
-                fg,
-            );
-            fill_round_rect(pix, cx - 1.0, cy + 1.0, 2.0, 7.0, 1.0, fg);
-        }
-        BtnAction::ColorOpen => {
-            // current colour disc inside a thin ring (opens the palette panel)
-            let c = crate::model::PALETTE[color_idx.min(crate::model::PALETTE.len() - 1)];
-            if let Some(path) = PathBuilder::from_circle(cx, cy, 9.4) {
-                stroke_round_poly(
-                    pix,
-                    &path,
-                    1.4,
-                    [fg[0], fg[1], fg[2], fg[3].min(170)],
-                );
-            }
-            let radius = 5.6 + 0.7 * hot;
-            fill_circle(pix, cx, cy, radius + 1.3, [0, 0, 0, (104.0 * fa) as u8]);
-            fill_circle(pix, cx, cy, radius, theme::with_alpha(c, fa));
-            if let Some(path) = PathBuilder::from_circle(cx, cy, (radius - 0.4).max(1.0)) {
-                stroke_round_poly(pix, &path, 0.8, [0, 0, 0, (70.0 * fa) as u8]);
-            }
-            let _ = selected;
-        }
-        BtnAction::Color(i) => {
-            let c = crate::model::PALETTE[i.min(crate::model::PALETTE.len() - 1)];
-            let r = 7.0 + 0.9 * hot;
-            if i == color_idx {
-                fill_circle(pix, cx, cy, r + 5.4, theme::alpha_over(theme::ACCENT, 0.42 * fa));
-            }
-            fill_circle(pix, cx, cy, r + 1.2, [0, 0, 0, (104.0 * fa) as u8]);
-            fill_circle(pix, cx, cy, r, theme::with_alpha(c, fa));
-            // hairline rim so the white swatch keeps an edge on dark glass
-            if let Some(path) = PathBuilder::from_circle(cx, cy, (r - 0.4).max(1.0)) {
-                stroke_round_poly(pix, &path, 0.8, [0, 0, 0, (70.0 * fa) as u8]);
-            }
-            if i == color_idx {
-                if let Some(path) = PathBuilder::from_circle(cx, cy, r + 3.0) {
-                    stroke_round_poly(pix, &path, 1.8, theme::with_alpha([255, 255, 255, 245], fa));
-                }
-            }
-            let _ = selected;
+            // outlined thumbtack silhouette with needle
+            let pts = [
+                (cx - 6.0, cy - 7.2),
+                (cx + 6.0, cy - 7.2),
+                (cx + 6.0, cy - 4.4),
+                (cx + 3.4, cy - 4.4),
+                (cx + 2.2, cy - 0.8),
+                (cx + 1.0, cy - 0.8),
+                (cx + 0.7, cy + 1.2),
+                (cx, cy + 7.0),
+                (cx - 0.7, cy + 1.2),
+                (cx - 1.0, cy - 0.8),
+                (cx - 2.2, cy - 0.8),
+                (cx - 3.4, cy - 4.4),
+                (cx - 6.0, cy - 4.4),
+            ];
+            stroke_poly(pix, &pts, true, 1.5, fg);
         }
         BtnAction::Undo => draw_history_icon(pix, cx, cy, fg, false),
         BtnAction::Redo => draw_history_icon(pix, cx, cy, fg, true),
         BtnAction::Finish => {
-            let base = theme::mix(theme::SUCCESS, theme::SUCCESS_BRIGHT, hot);
             if hot > 0.01 {
-                fill_circle(pix, cx, cy, 12.2 + 1.6 * hot, theme::alpha_over(theme::SUCCESS, 0.22 * hot * fa));
+                fill_circle(
+                    pix,
+                    cx,
+                    cy,
+                    14.0,
+                    [fg[0], fg[1], fg[2], (36.0 * hot * fa) as u8],
+                );
             }
-            fill_circle(pix, cx, cy, 10.5, theme::with_alpha(base, fa));
-            draw_check_icon(pix, cx, cy, [255, 255, 255, fg[3]], 0.80);
+            draw_check_icon(pix, cx, cy, fg, 1.02);
         }
         BtnAction::Cancel => {
-            let base = theme::mix(theme::DANGER, theme::DANGER_BRIGHT, hot);
             if hot > 0.01 {
-                fill_circle(pix, cx, cy, 12.2 + 1.6 * hot, theme::alpha_over(theme::DANGER, 0.22 * hot * fa));
+                fill_circle(
+                    pix,
+                    cx,
+                    cy,
+                    14.0,
+                    [fg[0], fg[1], fg[2], (36.0 * hot * fa) as u8],
+                );
             }
-            fill_circle(pix, cx, cy, 10.5, theme::with_alpha(base, fa));
-            draw_cross_icon(pix, cx, cy, [255, 255, 255, fg[3]], 0.74);
+            draw_cross_icon(pix, cx, cy, fg, 0.95);
         }
     }
+}
+
+fn stroke_dashed(pix: &mut Pixmap, path: &Path, width: f32, rgba: Rgba, dash: &[f32]) {
+    let stroke = Stroke {
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        dash: StrokeDash::new(dash.to_vec(), 0.0),
+        ..Stroke::default()
+    };
+    pix.stroke_path(path, &solid(rgba), &stroke, Transform::identity(), None);
 }
 
 fn draw_history_icon(pix: &mut Pixmap, cx: f32, cy: f32, fg: [u8; 4], mirror: bool) {
@@ -2522,8 +2409,14 @@ mod tests {
             appear: 1.0,
             lift: 0.0,
         };
-        draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, None, &fx);
-        // Contextual property bar for the active Rect tool (replaces the width panel).
+        draw_toolbar(&mut frame, &tb, Tool::Rect, true, false, &fx);
+        let sb = layout_style_bar(&tb, sw, sh);
+        let mut shover = vec![0.0_f32; sb.widths.len() + sb.colors.len()];
+        shover[5] = 1.0;
+        draw_style_bar(&mut frame, &sb, 4.0, 5, &shover, 1.0, 0.0);
+        frame.save_png(dir.join("render_overlay_demo.png")).expect("save overlay demo");
+
+        // Contextual property bar for the active Rect tool.
         let rect_style = ShapeStyle {
             fill: 1,
             round: true,
@@ -2533,14 +2426,10 @@ mod tests {
         let prop = layout_prop_bar(&tb, Tool::Rect, &rect_style, sw, sh, anchor).expect("prop bar");
         let phover = vec![0.0_f32; prop.buttons.len()];
         draw_prop_bar(&mut frame, &prop, &phover, None, 1.0, 0.0);
-        frame.save_png(dir.join("render_overlay_demo.png")).expect("save overlay demo");
-        let panel = layout_width_panel(&tb, sw, sh);
 
-        // Toolbar buttons cover every tool, colour, width, undo/redo, pin, finish, cancel.
+        // Toolbar: tools | capture utilities | history + actions.
         let kinds: Vec<BtnAction> = tb.buttons.iter().map(|b| b.action).collect();
-        assert_eq!(kinds.len(), Tool::ALL.len() + 1 + 7 + 3);
-        assert!(kinds.contains(&BtnAction::ColorOpen));
-        assert!(!kinds.iter().any(|k| matches!(k, BtnAction::Color(_))));
+        assert_eq!(kinds.len(), Tool::ALL.len() + 4 + 5);
         assert!(kinds.contains(&BtnAction::Finish));
         assert!(kinds.contains(&BtnAction::Cancel));
         assert!(kinds.contains(&BtnAction::Pin));
@@ -2548,44 +2437,44 @@ mod tests {
         assert!(kinds.contains(&BtnAction::Ocr));
         assert!(kinds.contains(&BtnAction::Record));
         assert!(kinds.contains(&BtnAction::RecordGif));
-        assert!(kinds.contains(&BtnAction::WidthOpen));
+        assert!(kinds.contains(&BtnAction::Undo));
+        assert!(kinds.contains(&BtnAction::Redo));
+        // Cancel precedes Finish (X then check, like the reference toolbar).
+        let idx = |a: BtnAction| kinds.iter().position(|k| *k == a).unwrap();
+        assert!(idx(BtnAction::Cancel) < idx(BtnAction::Finish));
+        assert_eq!(idx(BtnAction::Tool(Tool::Eraser)) + 1, idx(BtnAction::Scroll));
+        assert_eq!(idx(BtnAction::RecordGif) + 1, idx(BtnAction::Undo));
+        // Three groups separated by full-height dividers.
+        assert_eq!(tb.separators.len(), 2);
         for t in Tool::ALL {
             assert!(kinds.contains(&BtnAction::Tool(t)), "missing {t:?}");
         }
         assert_eq!(hit_toolbar(&tb, tb.buttons[0].rect.x + 2, tb.buttons[0].rect.y + 2), Some(0));
         assert_eq!(hit_toolbar(&tb, 0, 0), None);
+        assert!(tb.pill.w < 800, "toolbar width {} too wide", tb.pill.w);
 
-        // Colour panel: one chip per palette colour, centred over the colour button.
-        let color_anchor = tb
-            .buttons
-            .iter()
-            .find(|b| b.action == BtnAction::ColorOpen)
-            .map(|b| b.rect.x + b.rect.w / 2)
-            .unwrap();
-        let cpanel = layout_color_panel(&tb, sw, sh, color_anchor);
-        assert_eq!(cpanel.buttons.len(), PALETTE.len());
-        for (i, b) in cpanel.buttons.iter().enumerate() {
-            assert_eq!(b.action, BtnAction::Color(i));
-            assert_eq!(hit_panel(&cpanel, b.rect.x + 1, b.rect.y + 1), Some(i));
-        }
-        assert!(cpanel.rect.x >= 6 && cpanel.rect.x + cpanel.rect.w <= sw - 6);
-        assert!(cpanel.rect.y >= 6 && cpanel.rect.y + cpanel.rect.h <= sh - 6);
-        assert!(cpanel.rect.bottom() <= tb.pill.y || cpanel.rect.y >= tb.pill.bottom());
-        assert!(cpanel.rect.w < 300, "compact palette panel");
-        // The collapsed colour button shortens the bar noticeably.
-        assert!(tb.pill.w < 870, "toolbar width {} too wide", tb.pill.w);
+        // Style bar: width dots + palette swatches, hit-testable, on screen,
+        // sitting under the toolbar and never overlapping it.
+        assert_eq!(sb.widths.len(), STROKE_WIDTHS.len());
+        assert_eq!(sb.colors.len(), PALETTE.len());
+        assert_eq!(
+            hit_style_bar(&sb, sb.widths[2].x + 2, sb.widths[2].y + 2),
+            Some(StyleHit::Width(2))
+        );
+        assert_eq!(
+            hit_style_bar(&sb, sb.colors[4].x + 2, sb.colors[4].y + 2),
+            Some(StyleHit::Color(4))
+        );
+        assert_eq!(hit_style_bar(&sb, sb.bar.x - 1, sb.bar.y), None);
+        assert!(sb.bar.x >= 6 && sb.bar.x + sb.bar.w <= sw - 6);
+        assert!(sb.bar.y >= 6 && sb.bar.y + sb.bar.h <= sh - 6);
+        assert!(sb.bar.y >= tb.pill.bottom() + 4, "style bar sits under the toolbar");
+        // With no room below, the style bar flips above the toolbar.
+        let tb_low = layout_toolbar(&IRect::new(300, sh - 280, 300, 200), sw, sh);
+        let sb_low = layout_style_bar(&tb_low, sw, sh);
+        assert!(sb_low.bar.bottom() <= tb_low.pill.y, "style bar flips above");
 
-        // Width panel: 4 buttons, hit-testable, on screen, never overlapping the pill.
-        assert_eq!(panel.buttons.len(), STROKE_WIDTHS.len());
-        for (i, b) in panel.buttons.iter().enumerate() {
-            assert_eq!(hit_panel(&panel, b.rect.x + 1, b.rect.y + 1), Some(i));
-            assert_eq!(b.action, BtnAction::Width(i));
-        }
-        assert!(panel.rect.x >= 6 && panel.rect.x + panel.rect.w <= sw - 6);
-        assert!(panel.rect.y >= 6 && panel.rect.y + panel.rect.h <= sh - 6);
-        assert!(panel.rect.bottom() <= tb.pill.y || panel.rect.y >= tb.pill.bottom());
-
-        // Toolbar stays on screen for a selection near every corner.
+        // Toolbar and style bar stay on screen for a selection near every corner.
         for s in [
             IRect::new(0, 0, 50, 40),
             IRect::new(970, 20, 40, 40),
@@ -2596,9 +2485,9 @@ mod tests {
             assert!(t.pill.x >= 6, "pill x {} for {:?}", t.pill.x, s);
             assert!(t.pill.y >= 6 && t.pill.y + t.pill.h <= sh - 6, "pill y {} for {:?}", t.pill.y, s);
             assert!(t.pill.x + t.pill.w <= sw - 6, "pill right for {:?}", t.pill.w);
-            let p = layout_width_panel(&t, sw, sh);
-            assert!(p.rect.x >= 6 && p.rect.x + p.rect.w <= sw - 6, "panel x for {:?}", s);
-            assert!(p.rect.y >= 6 && p.rect.y + p.rect.h <= sh - 6, "panel y for {:?}", s);
+            let b = layout_style_bar(&t, sw, sh);
+            assert!(b.bar.x >= 6 && b.bar.x + b.bar.w <= sw - 6, "style x for {:?}", s);
+            assert!(b.bar.y >= 6 && b.bar.y + b.bar.h <= sh - 6, "style y for {:?}", s);
         }
     }
 
@@ -2672,6 +2561,9 @@ mod tests {
         let pb = layout_prop_bar(&tb_top, Tool::Rect, &style, sw, sh, tb_top.pill.x + 40).unwrap();
         assert!(!pb.tip_down);
         assert!(pb.bar.y >= tb_top.pill.bottom() + 6);
+        // Flipped below, the property bar also clears the persistent style bar.
+        let sb_top = layout_style_bar(&tb_top, sw, sh);
+        assert!(pb.bar.y >= sb_top.bar.bottom() + 4, "prop bar clears the style bar");
     }
 
     #[test]
@@ -2753,7 +2645,7 @@ mod tests {
             copy_pixmap(&mut frame, &base);
             draw_shapes(&mut frame, &shapes, None, 0.0, 0.0, &base);
             draw_selection_chrome(&mut frame, &sel, true);
-            draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, None, &fx);
+            draw_toolbar(&mut frame, &tb, Tool::Rect, true, false, &fx);
             let mut buf = Vec::new();
             to_bgra(&frame, &mut buf);
             let t0 = Instant::now();
@@ -2764,7 +2656,7 @@ mod tests {
                 copy_pixmap(&mut frame, &base);
                 draw_shapes(&mut frame, &shapes, None, 0.0, 0.0, &base);
                 draw_selection_chrome(&mut frame, &sel, true);
-                draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, None, &fx);
+                draw_toolbar(&mut frame, &tb, Tool::Rect, true, false, &fx);
             }
             let full_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
             let t0 = Instant::now();

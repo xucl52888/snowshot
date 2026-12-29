@@ -45,17 +45,20 @@ impl Tool {
 pub type Rgba = [u8; 4];
 
 pub const PALETTE: [Rgba; 6] = [
-    [255, 59, 48, 255],   // red
-    [255, 204, 0, 255],   // amber
-    [52, 199, 89, 255],   // green
     [10, 132, 255, 255],  // blue
+    [52, 199, 89, 255],   // green
+    [255, 204, 0, 255],   // amber
+    [142, 146, 156, 255], // gray
     [255, 255, 255, 255], // white
-    [17, 17, 17, 255],    // near black
+    [255, 59, 48, 255],   // red (default)
 ];
 
-pub const DEFAULT_STROKE_WIDTH: f32 = 3.0;
+/// Index of the default drawing colour (red, last swatch like the reference).
+pub const DEFAULT_COLOR_INDEX: usize = 5;
+
+pub const DEFAULT_STROKE_WIDTH: f32 = 4.0;
 /// Width choices offered by the toolbar's width panel.
-pub const STROKE_WIDTHS: [f32; 4] = [2.0, 4.0, 7.0, 11.0];
+pub const STROKE_WIDTHS: [f32; 3] = [2.0, 4.0, 8.0];
 
 pub const MOSAIC_BLOCK: i32 = 12;
 pub const MOSAIC_BRUSH: f32 = 30.0;

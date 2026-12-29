@@ -11,8 +11,8 @@
 //!   drag:x0,y0,x1,y1                                 left drag
 //!   number:x,y                                        place a step number
 //!   erase:x0,y0,x1,y1                                eraser drag
-//!   width:<0..3>                                     open width panel and pick a width
-//!   color:<0..5>                                     pick a palette colour
+//!   width:<0..2>                                     click a stroke-width dot on the style bar
+//!   color:<0..5>                                     click a palette swatch on the style bar
 //!   undo | redo                                      toolbar undo / redo
 //!   text:CONTENT                                     text tool + type + Enter
 //!   movesel:dx,dy                                    Select tool, drag selection by delta
@@ -36,19 +36,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const MK_LBUTTON: usize = 0x0001;
 
-// Must match render.rs toolbar geometry.
+// Must match render.rs toolbar / style bar geometry.
 const TB_BTN: i32 = 36;
 const TB_PAD: i32 = 8;
 const TB_H: i32 = 48;
-const TB_GAP: i32 = 15;
+const TB_GAP: i32 = 14;
 const N_TOOLS: i32 = 11;
 const N_COLORS: i32 = 6;
-const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + TB_BTN + TB_GAP + 3 * TB_BTN
-    + TB_GAP
-    + 7 * TB_BTN
-    + TB_PAD * 2;
-const PANEL_W: i32 = 4 * 42 + 12;
-const PANEL_H: i32 = 44;
+const N_WIDTHS: i32 = 3;
+const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + 4 * TB_BTN + TB_GAP + 5 * TB_BTN + TB_PAD * 2;
+const STYLE_H: i32 = 40;
+const STYLE_PAD: i32 = 10;
+const STYLE_W_SLOT: i32 = 28;
+const STYLE_C_SLOT: i32 = 30;
+const STYLE_DIV_GAP: i32 = 8;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -106,55 +107,37 @@ struct Layout {
 }
 
 impl Layout {
-    /// Toolbar button index → centre. Order: tools(0..10), colour(11), width(12), undo(13), redo(14),
-    /// scroll(15), ocr(16), record(17), record_gif(18), pin(19), finish(20), cancel(21).
+    /// Toolbar button index → centre. Order: tools(0..10), scroll(11), ocr(12),
+    /// record(13), gif(14), undo(15), redo(16), pin(17), cancel(18), finish(19).
     fn slot(&self, slot: i32) -> (i32, i32) {
         let mut x = self.pill_x + TB_PAD;
         if slot < N_TOOLS {
             return (x + slot * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2);
         }
         x += N_TOOLS * TB_BTN + TB_GAP;
-        if slot == N_TOOLS {
-            return (x + TB_BTN / 2, self.pill_y + TB_H / 2);
-        }
-        x += TB_BTN + TB_GAP;
-        let after = slot - N_TOOLS - 1; // 0 width, 1 undo, 2 redo, then gap, 3 scroll ... 9 cancel
-        if after < 3 {
+        let after = slot - N_TOOLS; // 0..3 utilities, then gap, 4..8 actions
+        if after < 4 {
             return (x + after * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2);
         }
-        x += 3 * TB_BTN + TB_GAP;
-        (x + (after - 3) * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2)
+        x += 4 * TB_BTN + TB_GAP;
+        (x + (after - 4) * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2)
     }
 
-    fn panel_slot(&self, i: i32) -> (i32, i32) {
-        let w = PANEL_W;
-        let mut y = self.pill_y - 8 - PANEL_H;
-        if y < 6 {
-            y = self.pill_y + TB_H + 8;
-        }
-        let mut x = self.pill_x + PILL_W - w - 4;
-        if x < 6 {
-            x = 6;
-        }
-        (x + 6 + i * 42 + 20, y + PANEL_H / 2)
+    /// Style bar sits 8px under the toolbar, left-aligned with it.
+    fn style_y(&self) -> i32 {
+        self.pill_y + TB_H + 8 + STYLE_H / 2
     }
 
-    /// Palette popup is centred above the colour button.
-    fn color_panel_slot(&self, i: i32) -> (i32, i32) {
-        let w = N_COLORS * 42 + 12;
-        let mut y = self.pill_y - 8 - PANEL_H;
-        if y < 6 {
-            y = self.pill_y + TB_H + 8;
-        }
-        let (cx, _) = self.slot(N_TOOLS);
-        let mut x = cx - w / 2;
-        if x < 6 {
-            x = 6;
-        }
-        if x + w > 1914 {
-            x = 1914 - w;
-        }
-        (x + 6 + i * 42 + 20, y + PANEL_H / 2)
+    fn width_slot(&self, i: i32) -> (i32, i32) {
+        (
+            self.pill_x + STYLE_PAD + i * STYLE_W_SLOT + STYLE_W_SLOT / 2,
+            self.style_y(),
+        )
+    }
+
+    fn color_slot(&self, i: i32) -> (i32, i32) {
+        let x0 = self.pill_x + STYLE_PAD + N_WIDTHS * STYLE_W_SLOT + STYLE_DIV_GAP * 2 + 1;
+        (x0 + i * STYLE_C_SLOT + STYLE_C_SLOT / 2, self.style_y())
     }
 }
 
@@ -233,22 +216,18 @@ fn main() {
                 }
                 "color" => {
                     let idx: i32 = arg.unwrap().parse().unwrap();
-                    let (bx, by) = lay.slot(N_TOOLS);
-                    click(h, bx, by); // open the palette panel
-                    let (px, py) = lay.color_panel_slot(idx);
-                    click(h, px, py);
+                    let (cx, cy) = lay.color_slot(idx);
+                    click(h, cx, cy);
                     println!("color {idx} chosen");
                 }
                 "width" => {
                     let idx: i32 = arg.unwrap().parse().unwrap();
-                    let (wx, wy) = lay.slot(N_TOOLS + 1);
-                    click(h, wx, wy); // open the width panel
-                    let (px, py) = lay.panel_slot(idx);
-                    click(h, px, py);
+                    let (wx, wy) = lay.width_slot(idx);
+                    click(h, wx, wy);
                     println!("width {idx} chosen");
                 }
                 "undo" | "redo" => {
-                    let slot = if name == "undo" { 13 } else { 14 };
+                    let slot = if name == "undo" { 15 } else { 16 };
                     let (bx, by) = lay.slot(slot);
                     click(h, bx, by);
                 }
@@ -320,32 +299,32 @@ fn main() {
                     println!("selection resized SE by ({dx},{dy})");
                 }
                 "scroll" => {
-                    let (bx, by) = lay.slot(15);
+                    let (bx, by) = lay.slot(11);
                     click(h, bx, by);
                     println!("scroll clicked");
                 }
                 "ocr" => {
-                    let (bx, by) = lay.slot(16);
+                    let (bx, by) = lay.slot(12);
                     click(h, bx, by);
                     println!("ocr clicked");
                 }
                 "record" => {
-                    let (bx, by) = lay.slot(17);
+                    let (bx, by) = lay.slot(13);
                     click(h, bx, by);
                     println!("record clicked");
                 }
                 "gif" => {
-                    let (bx, by) = lay.slot(18);
+                    let (bx, by) = lay.slot(14);
                     click(h, bx, by);
                     println!("gif clicked");
                 }
                 "pin" => {
-                    let (bx, by) = lay.slot(19);
+                    let (bx, by) = lay.slot(17);
                     click(h, bx, by);
                     println!("pin clicked");
                 }
                 "finish" => {
-                    let (bx, by) = lay.slot(20);
+                    let (bx, by) = lay.slot(19);
                     click(h, bx, by);
                     println!("finish clicked");
                 }
