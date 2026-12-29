@@ -21,7 +21,7 @@ use crate::model::{
     next_number, Shape, ShapeKind, ShapeStore, ShapeStyle, Tool, DEFAULT_STROKE_WIDTH, PALETTE,
     STROKE_WIDTHS,
 };
-use crate::render::{self, BtnAction, Panel, PropBar, Toolbar, ToolbarFx};
+use crate::render::{self, BtnAction, Panel, PanelKind, PropBar, Toolbar, ToolbarFx};
 use crate::text;
 use crate::theme;
 
@@ -143,7 +143,8 @@ struct Session {
     hint_appear: f32,
     anim_last: Instant,
     pill: Option<PillAnim>,
-    size_open: bool,
+    /// Which popup panel (stroke width or palette) is open, if any.
+    panel_kind: Option<PanelKind>,
     panel: Option<Panel>,
     hover_panel: Option<usize>,
     hover_panel_amt: Vec<f32>,
@@ -265,7 +266,7 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         hint_appear: 0.0,
         anim_last: Instant::now(),
         pill: None,
-        size_open: false,
+        panel_kind: None,
         panel: None,
         hover_panel: None,
         hover_panel_amt: Vec::new(),
@@ -346,6 +347,15 @@ impl Session {
         self.prop_inside = false;
         self.prop_hover_amt.clear();
         self.prop_bar = None;
+    }
+
+    /// Hide the popup panel (stroke width or palette) and reset its motion state.
+    fn close_panel(&mut self) {
+        self.panel_kind = None;
+        self.panel = None;
+        self.hover_panel = None;
+        self.panel_appear = 0.0;
+        self.hover_panel_amt.clear();
     }
 }
 
@@ -479,20 +489,43 @@ fn redraw(s: &mut Session) {
                 s.stroke,
                 s.store.can_undo(),
                 s.store.can_redo(),
-                s.size_open,
+                s.panel_kind,
                 &fx,
             );
-            if s.size_open {
-                let panel = render::layout_width_panel(&tb, s.sw, s.sh);
+            if let Some(kind) = s.panel_kind {
                 let pe = theme::ease_out_cubic(s.panel_appear);
-                render::draw_width_panel(
-                    &mut s.frame,
-                    &panel,
-                    s.stroke,
-                    &s.hover_panel_amt,
-                    pe,
-                    (1.0 - pe) * 6.0,
-                );
+                let panel = match kind {
+                    PanelKind::Width => {
+                        let panel = render::layout_width_panel(&tb, s.sw, s.sh);
+                        render::draw_width_panel(
+                            &mut s.frame,
+                            &panel,
+                            s.stroke,
+                            &s.hover_panel_amt,
+                            pe,
+                            (1.0 - pe) * 6.0,
+                        );
+                        panel
+                    }
+                    PanelKind::Color => {
+                        let anchor_x = tb
+                            .buttons
+                            .iter()
+                            .find(|b| b.action == BtnAction::ColorOpen)
+                            .map(|b| b.rect.x + b.rect.w / 2)
+                            .unwrap_or(tb.pill.x + tb.pill.w / 2);
+                        let panel = render::layout_color_panel(&tb, s.sw, s.sh, anchor_x);
+                        render::draw_color_panel(
+                            &mut s.frame,
+                            &panel,
+                            s.color_idx,
+                            &s.hover_panel_amt,
+                            pe,
+                            (1.0 - pe) * 6.0,
+                        );
+                        panel
+                    }
+                };
                 s.panel = Some(panel);
                 s.prop_bar = None;
             } else {
@@ -762,16 +795,16 @@ fn tick_motion(s: &mut Session) -> bool {
             s.appear = (s.appear + dt / TOOLBAR_IN_MS).min(1.0);
             changed = true;
         }
-        if s.size_open && s.panel_appear < 1.0 {
+        if s.panel_kind.is_some() && s.panel_appear < 1.0 {
             s.panel_appear = (s.panel_appear + dt / PANEL_IN_MS).min(1.0);
             changed = true;
         }
-        if s.prop_open && !s.size_open && s.prop_appear < 1.0 {
+        if s.prop_open && s.panel_kind.is_none() && s.prop_appear < 1.0 {
             s.prop_appear = (s.prop_appear + dt / PANEL_IN_MS).min(1.0);
             changed = true;
         }
     }
-    if !s.size_open && s.panel_appear != 0.0 {
+    if s.panel_kind.is_none() && s.panel_appear != 0.0 {
         s.panel_appear = 0.0;
     }
     if !s.prop_open {
@@ -794,8 +827,12 @@ fn tick_motion(s: &mut Session) -> bool {
         }
     }
 
-    // Ease hover intensity per width-panel button.
-    let pm = if s.size_open && s.panel.is_some() { 4 } else { 0 };
+    // Ease hover intensity per popup panel button (width or palette chips).
+    let pm = if s.panel_kind.is_some() {
+        s.panel.as_ref().map(|p| p.buttons.len()).unwrap_or(0)
+    } else {
+        0
+    };
     if s.hover_panel_amt.len() != pm {
         s.hover_panel_amt.resize(pm, 0.0);
         changed = true;
@@ -814,7 +851,7 @@ fn tick_motion(s: &mut Session) -> bool {
     let pn = s
         .prop_bar
         .as_ref()
-        .filter(|_| s.prop_open && !s.size_open)
+        .filter(|_| s.prop_open && s.panel_kind.is_none())
         .map(|p| p.buttons.len())
         .unwrap_or(0);
     if s.prop_hover_amt.len() != pn {
@@ -1189,11 +1226,14 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
         return;
     }
 
-    // 1) Width panel floats above the toolbar, so it gets the first hit test.
-    if s.stage == Stage::Adjust && s.size_open {
+    // 1) The popup panel (stroke width / palette) floats above the toolbar,
+    //    so it gets the first hit test; clicks on its chrome are swallowed.
+    if s.stage == Stage::Adjust && s.panel_kind.is_some() {
         if let Some(panel) = s.panel.as_ref() {
-            if let Some(idx) = render::hit_panel(panel, x, y) {
-                click_panel(s, idx);
+            if panel.rect.contains(x, y) {
+                if let Some(idx) = render::hit_panel(panel, x, y) {
+                    click_panel(s, idx);
+                }
                 return;
             }
         }
@@ -1201,7 +1241,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
 
     // 2) Contextual property bar floats above the toolbar as well; clicks on
     //    its chrome are swallowed, clicks on a chip change the tool style.
-    if s.stage == Stage::Adjust && !s.size_open && s.prop_open {
+    if s.stage == Stage::Adjust && s.panel_kind.is_none() && s.prop_open {
         let hit = s.prop_bar.as_ref().filter(|pb| pb.bar.contains(x, y)).map(|pb| {
             (render::hit_prop_bar(pb, x, y), pb.bar)
         });
@@ -1224,12 +1264,9 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
     }
     s.press_btn = None;
 
-    // 3) Any other click dismisses an open width panel and proceeds normally.
-    if s.size_open {
-        s.size_open = false;
-        s.hover_panel = None;
-        s.panel_appear = 0.0;
-        s.hover_panel_amt.clear();
+    // 3) Any other click dismisses an open popup panel and proceeds normally.
+    if s.panel_kind.is_some() {
+        s.close_panel();
         redraw(s);
     }
 
@@ -1342,12 +1379,12 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
 fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
     // Hover highlight when idle over the width panel / toolbar.
     if s.stage == Stage::Adjust && s.drag.is_none() && s.edit.is_none() {
-        let panel_idx = if s.size_open {
+        let panel_idx = if s.panel_kind.is_some() {
             s.panel.as_ref().and_then(|p| render::hit_panel(p, x, y))
         } else {
             None
         };
-        let prop_inside = !s.size_open
+        let prop_inside = s.panel_kind.is_none()
             && s.prop_bar.as_ref().map(|pb| pb.bar.contains(x, y)).unwrap_or(false);
         let prop_idx = if prop_inside {
             s.prop_bar.as_ref().and_then(|pb| render::hit_prop_bar(pb, x, y))
@@ -1493,6 +1530,9 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
                 s.press_btn = None;
                 s.pill = None;
                 s.appear = 0.0;
+                s.panel_kind = None;
+                s.panel = None;
+                s.hover_panel = None;
                 s.panel_appear = 0.0;
                 s.hover_amt.clear();
                 s.hover_panel_amt.clear();
@@ -1536,12 +1576,7 @@ fn click_button(s: &mut Session, idx: usize) {
             let old_tool = s.tool;
             let same = old_tool == t;
             s.tool = t;
-            if s.size_open {
-                s.size_open = false;
-                s.hover_panel = None;
-                s.panel_appear = 0.0;
-                s.hover_panel_amt.clear();
-            }
+            s.close_panel();
             s.hover_btn = Some(idx);
             if same {
                 // Clicking the active tool again folds / unfolds its property bar.
@@ -1581,25 +1616,29 @@ fn click_button(s: &mut Session, idx: usize) {
             }
             redraw(s);
         }
-        BtnAction::Color(i) => {
-            s.color_idx = i.min(PALETTE.len() - 1);
+        BtnAction::ColorOpen => {
+            let opening = s.panel_kind != Some(PanelKind::Color);
+            s.close_panel();
             s.hover_btn = Some(idx);
-            redraw(s);
-        }
-        BtnAction::WidthOpen => {
-            s.size_open = !s.size_open;
-            s.hover_panel = None;
-            s.hover_btn = Some(idx);
-            s.panel_appear = 0.0;
-            s.hover_panel_amt.clear();
-            if s.size_open {
+            if opening {
+                s.panel_kind = Some(PanelKind::Color);
                 // Only one secondary bubble at a time.
                 s.close_prop();
             }
             redraw(s);
         }
-        BtnAction::Width(_) => {
-            // Width buttons only exist in the popup panel.
+        BtnAction::WidthOpen => {
+            let opening = s.panel_kind != Some(PanelKind::Width);
+            s.close_panel();
+            s.hover_btn = Some(idx);
+            if opening {
+                s.panel_kind = Some(PanelKind::Width);
+                s.close_prop();
+            }
+            redraw(s);
+        }
+        BtnAction::Width(_) | BtnAction::Color(_) => {
+            // Panel chips only exist in the popup panels.
         }
         BtnAction::Undo => {
             if s.store.undo() {
@@ -1613,28 +1652,28 @@ fn click_button(s: &mut Session, idx: usize) {
         }
         BtnAction::Scroll => {
             if let Some(sel) = s.sel {
-                s.size_open = false;
+                s.close_panel();
                 s.action = CloseAction::Scroll(sel);
                 s.want_close = true;
             }
         }
         BtnAction::Ocr => {
             if let Some(sel) = s.sel {
-                s.size_open = false;
+                s.close_panel();
                 s.action = CloseAction::Ocr(sel);
                 s.want_close = true;
             }
         }
         BtnAction::Record => {
             if let Some(sel) = s.sel {
-                s.size_open = false;
+                s.close_panel();
                 s.action = CloseAction::Record(sel, false);
                 s.want_close = true;
             }
         }
         BtnAction::RecordGif => {
             if let Some(sel) = s.sel {
-                s.size_open = false;
+                s.close_panel();
                 s.action = CloseAction::Record(sel, true);
                 s.want_close = true;
             }
@@ -1698,14 +1737,19 @@ fn click_panel(s: &mut Session, idx: usize) {
     let Some(btn) = s.panel.as_ref().and_then(|p| p.buttons.get(idx)).copied() else {
         return;
     };
-    if let BtnAction::Width(i) = btn.action {
-        s.stroke = STROKE_WIDTHS[i.min(STROKE_WIDTHS.len() - 1)];
-        s.size_open = false;
-        s.hover_panel = None;
-        s.panel_appear = 0.0;
-        s.hover_panel_amt.clear();
-        crate::log(&format!("stroke width -> {}", s.stroke));
-        redraw(s);
+    match btn.action {
+        BtnAction::Width(i) => {
+            s.stroke = STROKE_WIDTHS[i.min(STROKE_WIDTHS.len() - 1)];
+            s.close_panel();
+            crate::log(&format!("stroke width -> {}", s.stroke));
+            redraw(s);
+        }
+        BtnAction::Color(i) => {
+            s.color_idx = i.min(PALETTE.len() - 1);
+            s.close_panel();
+            redraw(s);
+        }
+        _ => {}
     }
 }
 
@@ -1719,11 +1763,8 @@ fn on_key_down(s: &mut Session, vk: u32) {
     }
     let vk = vk as u16;
     if vk == VK_ESCAPE {
-        if s.size_open {
-            s.size_open = false;
-            s.hover_panel = None;
-            s.panel_appear = 0.0;
-            s.hover_panel_amt.clear();
+        if s.panel_kind.is_some() {
+            s.close_panel();
             redraw(s);
         } else if s.prop_open {
             s.close_prop();
@@ -1824,11 +1865,8 @@ unsafe extern "system" fn overlay_wndproc(
             }
             WM_RBUTTONUP => {
                 if s.edit.is_none() {
-                    if s.size_open {
-                        s.size_open = false;
-                        s.hover_panel = None;
-                        s.panel_appear = 0.0;
-                        s.hover_panel_amt.clear();
+                    if s.panel_kind.is_some() {
+                        s.close_panel();
                         redraw(s);
                     } else if s.prop_open {
                         s.close_prop();

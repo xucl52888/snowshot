@@ -41,10 +41,9 @@ const TB_BTN: i32 = 36;
 const TB_PAD: i32 = 8;
 const TB_H: i32 = 48;
 const TB_GAP: i32 = 15;
-const TB_COLOR_W: i32 = 30;
 const N_TOOLS: i32 = 11;
 const N_COLORS: i32 = 6;
-const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + N_COLORS * TB_COLOR_W + TB_GAP + 3 * TB_BTN
+const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + TB_BTN + TB_GAP + 3 * TB_BTN
     + TB_GAP
     + 7 * TB_BTN
     + TB_PAD * 2;
@@ -107,23 +106,19 @@ struct Layout {
 }
 
 impl Layout {
-    /// Toolbar button index → centre. Order: tools(0..10), colours(11..16), width(17), undo(18), redo(19),
-    /// scroll(20), ocr(21), record(22), record_gif(23), pin(24), finish(25), cancel(26).
+    /// Toolbar button index → centre. Order: tools(0..10), colour(11), width(12), undo(13), redo(14),
+    /// scroll(15), ocr(16), record(17), record_gif(18), pin(19), finish(20), cancel(21).
     fn slot(&self, slot: i32) -> (i32, i32) {
         let mut x = self.pill_x + TB_PAD;
         if slot < N_TOOLS {
             return (x + slot * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2);
         }
         x += N_TOOLS * TB_BTN + TB_GAP;
-        let color_slot = slot - N_TOOLS;
-        if color_slot < N_COLORS {
-            return (
-                x + color_slot * TB_COLOR_W + TB_COLOR_W / 2,
-                self.pill_y + TB_H / 2,
-            );
+        if slot == N_TOOLS {
+            return (x + TB_BTN / 2, self.pill_y + TB_H / 2);
         }
-        x += N_COLORS * TB_COLOR_W + TB_GAP;
-        let after = slot - N_TOOLS - N_COLORS; // 0 width, 1 undo, 2 redo, then gap, 3 pin, 4 finish, 5 cancel
+        x += TB_BTN + TB_GAP;
+        let after = slot - N_TOOLS - 1; // 0 width, 1 undo, 2 redo, then gap, 3 scroll ... 9 cancel
         if after < 3 {
             return (x + after * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2);
         }
@@ -140,6 +135,24 @@ impl Layout {
         let mut x = self.pill_x + PILL_W - w - 4;
         if x < 6 {
             x = 6;
+        }
+        (x + 6 + i * 42 + 20, y + PANEL_H / 2)
+    }
+
+    /// Palette popup is centred above the colour button.
+    fn color_panel_slot(&self, i: i32) -> (i32, i32) {
+        let w = N_COLORS * 42 + 12;
+        let mut y = self.pill_y - 8 - PANEL_H;
+        if y < 6 {
+            y = self.pill_y + TB_H + 8;
+        }
+        let (cx, _) = self.slot(N_TOOLS);
+        let mut x = cx - w / 2;
+        if x < 6 {
+            x = 6;
+        }
+        if x + w > 1914 {
+            x = 1914 - w;
         }
         (x + 6 + i * 42 + 20, y + PANEL_H / 2)
     }
@@ -220,19 +233,22 @@ fn main() {
                 }
                 "color" => {
                     let idx: i32 = arg.unwrap().parse().unwrap();
-                    let (bx, by) = lay.slot(N_TOOLS + idx);
-                    click(h, bx, by);
+                    let (bx, by) = lay.slot(N_TOOLS);
+                    click(h, bx, by); // open the palette panel
+                    let (px, py) = lay.color_panel_slot(idx);
+                    click(h, px, py);
+                    println!("color {idx} chosen");
                 }
                 "width" => {
                     let idx: i32 = arg.unwrap().parse().unwrap();
-                    let (wx, wy) = lay.slot(N_TOOLS + N_COLORS);
+                    let (wx, wy) = lay.slot(N_TOOLS + 1);
                     click(h, wx, wy); // open the width panel
                     let (px, py) = lay.panel_slot(idx);
                     click(h, px, py);
                     println!("width {idx} chosen");
                 }
                 "undo" | "redo" => {
-                    let slot = if name == "undo" { 18 } else { 19 };
+                    let slot = if name == "undo" { 13 } else { 14 };
                     let (bx, by) = lay.slot(slot);
                     click(h, bx, by);
                 }
@@ -304,32 +320,32 @@ fn main() {
                     println!("selection resized SE by ({dx},{dy})");
                 }
                 "scroll" => {
-                    let (bx, by) = lay.slot(20);
+                    let (bx, by) = lay.slot(15);
                     click(h, bx, by);
                     println!("scroll clicked");
                 }
                 "ocr" => {
-                    let (bx, by) = lay.slot(21);
+                    let (bx, by) = lay.slot(16);
                     click(h, bx, by);
                     println!("ocr clicked");
                 }
                 "record" => {
-                    let (bx, by) = lay.slot(22);
+                    let (bx, by) = lay.slot(17);
                     click(h, bx, by);
                     println!("record clicked");
                 }
                 "gif" => {
-                    let (bx, by) = lay.slot(23);
+                    let (bx, by) = lay.slot(18);
                     click(h, bx, by);
                     println!("gif clicked");
                 }
                 "pin" => {
-                    let (bx, by) = lay.slot(24);
+                    let (bx, by) = lay.slot(19);
                     click(h, bx, by);
                     println!("pin clicked");
                 }
                 "finish" => {
-                    let (bx, by) = lay.slot(25);
+                    let (bx, by) = lay.slot(20);
                     click(h, bx, by);
                     println!("finish clicked");
                 }

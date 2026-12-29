@@ -1109,8 +1109,12 @@ pub fn draw_selection_chrome(pix: &mut Pixmap, sel: &IRect, show_handles: bool) 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BtnAction {
     Tool(Tool),
+    /// Palette chip inside the colour popup panel.
     Color(usize),
+    /// Toolbar button showing the current colour; opens the palette panel.
+    ColorOpen,
     WidthOpen,
+    /// Stroke-width chip inside the width popup panel.
     Width(usize),
     Undo,
     Redo,
@@ -1121,6 +1125,13 @@ pub enum BtnAction {
     Pin,
     Finish,
     Cancel,
+}
+
+/// Which popup panel is currently open under the toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelKind {
+    Width,
+    Color,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1145,7 +1156,6 @@ pub struct Panel {
 }
 
 const TB_BTN: i32 = 36;
-const TB_COLOR_W: i32 = 30;
 /// Gap between button groups; a 1px divider sits in the middle.
 const TB_GAP: i32 = 15;
 const TB_H: i32 = 48;
@@ -1155,10 +1165,9 @@ const PANEL_H: i32 = 44;
 
 pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
     let n_tools = Tool::ALL.len() as i32;
-    let n_colors = crate::model::PALETTE.len() as i32;
     let content_w = n_tools * TB_BTN
         + TB_GAP
-        + n_colors * TB_COLOR_W
+        + TB_BTN // current colour button (opens the palette panel)
         + TB_GAP
         + 3 * TB_BTN // width, undo, redo
         + TB_GAP
@@ -1204,15 +1213,8 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
         push(&mut buttons, TB_BTN, BtnAction::Tool(t), &mut x);
     }
     group_gap(&mut x, &mut separators);
-    // Palette swatches.
-    for i in 0..crate::model::PALETTE.len() {
-        let r = IRect::new(x + 3, y, TB_COLOR_W - 6, TB_BTN);
-        buttons.push(Btn {
-            rect: r,
-            action: BtnAction::Color(i),
-        });
-        x += TB_COLOR_W;
-    }
+    // Current colour (opens the palette panel).
+    push(&mut buttons, TB_BTN, BtnAction::ColorOpen, &mut x);
     group_gap(&mut x, &mut separators);
     // Stroke width, undo / redo.
     push(&mut buttons, TB_BTN, BtnAction::WidthOpen, &mut x);
@@ -1265,6 +1267,42 @@ pub fn layout_width_panel(tb: &Toolbar, screen_w: i32, screen_h: i32) -> Panel {
         buttons.push(Btn {
             rect: IRect::new(x + 6 + i as i32 * PANEL_BTN, by, PANEL_BTN - 2, 34),
             action: BtnAction::Width(i),
+        });
+    }
+    Panel { rect, buttons }
+}
+
+/// Palette popup panel: the six palette colours in a row, centred above the
+/// toolbar's colour button (flips below when there is no room on top).
+pub fn layout_color_panel(
+    tb: &Toolbar,
+    screen_w: i32,
+    screen_h: i32,
+    anchor_x: i32,
+) -> Panel {
+    let n = crate::model::PALETTE.len() as i32;
+    let w = n * PANEL_BTN + 12;
+    let mut y = tb.pill.y - 8 - PANEL_H;
+    if y < 6 {
+        y = tb.pill.y + tb.pill.h + 8;
+    }
+    if y + PANEL_H > screen_h - 6 {
+        y = (screen_h - 6 - PANEL_H).max(6);
+    }
+    let mut x = anchor_x - w / 2;
+    if x + w > screen_w - 6 {
+        x = screen_w - 6 - w;
+    }
+    if x < 6 {
+        x = 6;
+    }
+    let rect = IRect::new(x, y, w, PANEL_H);
+    let mut buttons = Vec::new();
+    let by = y + (PANEL_H - 34) / 2;
+    for i in 0..crate::model::PALETTE.len() {
+        buttons.push(Btn {
+            rect: IRect::new(x + 6 + i as i32 * PANEL_BTN, by, PANEL_BTN - 2, 34),
+            action: BtnAction::Color(i),
         });
     }
     Panel { rect, buttons }
@@ -1674,6 +1712,87 @@ pub fn draw_width_panel(
     }
 }
 
+/// Draw the palette popup panel with circular swatches.
+pub fn draw_color_panel(
+    pix: &mut Pixmap,
+    panel: &Panel,
+    current_color: usize,
+    hover: &[f32],
+    appear: f32,
+    lift: f32,
+) {
+    let a = appear.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let p = &panel.rect;
+    draw_panel(
+        pix,
+        p.x as f32,
+        p.y as f32 + lift,
+        p.w as f32,
+        p.h as f32,
+        theme::RADIUS_PANEL,
+        a,
+    );
+    for (i, btn) in panel.buttons.iter().enumerate() {
+        let r = &btn.rect;
+        let cx = r.x as f32 + r.w as f32 / 2.0;
+        let cy = r.y as f32 + r.h as f32 / 2.0 + lift;
+        let selected = i == current_color;
+        let hot = hover.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let color = crate::model::PALETTE[i.min(crate::model::PALETTE.len() - 1)];
+        if hot > 0.01 && !selected {
+            fill_round_rect(
+                pix,
+                r.x as f32 + 1.0,
+                r.y as f32 + 1.0 + lift,
+                r.w as f32 - 2.0,
+                r.h as f32 - 2.0,
+                8.0,
+                [255, 255, 255, (24.0 * hot * a).round() as u8],
+            );
+        }
+        if selected {
+            fill_round_rect(
+                pix,
+                r.x as f32 + 1.0,
+                r.y as f32 + 1.0 + lift,
+                r.w as f32 - 2.0,
+                r.h as f32 - 2.0,
+                8.0,
+                theme::with_alpha(theme::ACCENT_SOFT, a),
+            );
+            stroke_round_rect(
+                pix,
+                r.x as f32 + 1.5,
+                r.y as f32 + 1.5 + lift,
+                r.w as f32 - 3.0,
+                r.h as f32 - 3.0,
+                7.5,
+                1.0,
+                theme::with_alpha(theme::ACCENT_RING, a),
+            );
+        }
+        let radius = 7.6 + 0.9 * hot;
+        fill_circle(pix, cx, cy, radius + 1.4, [0, 0, 0, (104.0 * a) as u8]);
+        fill_circle(pix, cx, cy, radius, theme::with_alpha(color, a));
+        if let Some(path) = PathBuilder::from_circle(cx, cy, (radius - 0.4).max(1.0)) {
+            stroke_round_poly(pix, &path, 0.8, [0, 0, 0, (70.0 * a) as u8]);
+        }
+        if selected {
+            if let Some(path) = PathBuilder::from_circle(cx, cy, radius + 3.4) {
+                stroke_round_poly(
+                    pix,
+                    &path,
+                    1.8,
+                    theme::with_alpha([255, 255, 255, 245], a),
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_toolbar(
     pix: &mut Pixmap,
@@ -1683,7 +1802,7 @@ pub fn draw_toolbar(
     stroke_width: f32,
     can_undo: bool,
     can_redo: bool,
-    size_open: bool,
+    open_panel: Option<PanelKind>,
     fx: &ToolbarFx,
 ) {
     let a = fx.appear.clamp(0.0, 1.0);
@@ -1749,7 +1868,8 @@ pub fn draw_toolbar(
         let is_tool = matches!(btn.action, BtnAction::Tool(_));
         let selected = match btn.action {
             BtnAction::Tool(t) => t == active_tool,
-            BtnAction::WidthOpen => size_open,
+            BtnAction::WidthOpen => open_panel == Some(PanelKind::Width),
+            BtnAction::ColorOpen => open_panel == Some(PanelKind::Color),
             _ => false,
         };
         let hot = if disabled {
@@ -1771,7 +1891,7 @@ pub fn draw_toolbar(
                 [255, 255, 255, alpha],
             );
         }
-        if size_open && matches!(btn.action, BtnAction::WidthOpen) {
+        if selected && matches!(btn.action, BtnAction::WidthOpen | BtnAction::ColorOpen) {
             fill_round_rect(
                 pix,
                 r.x as f32 + 2.0,
@@ -2041,6 +2161,25 @@ fn draw_icon(
                 fg,
             );
             fill_round_rect(pix, cx - 1.0, cy + 1.0, 2.0, 7.0, 1.0, fg);
+        }
+        BtnAction::ColorOpen => {
+            // current colour disc inside a thin ring (opens the palette panel)
+            let c = crate::model::PALETTE[color_idx.min(crate::model::PALETTE.len() - 1)];
+            if let Some(path) = PathBuilder::from_circle(cx, cy, 9.4) {
+                stroke_round_poly(
+                    pix,
+                    &path,
+                    1.4,
+                    [fg[0], fg[1], fg[2], fg[3].min(170)],
+                );
+            }
+            let radius = 5.6 + 0.7 * hot;
+            fill_circle(pix, cx, cy, radius + 1.3, [0, 0, 0, (104.0 * fa) as u8]);
+            fill_circle(pix, cx, cy, radius, theme::with_alpha(c, fa));
+            if let Some(path) = PathBuilder::from_circle(cx, cy, (radius - 0.4).max(1.0)) {
+                stroke_round_poly(pix, &path, 0.8, [0, 0, 0, (70.0 * fa) as u8]);
+            }
+            let _ = selected;
         }
         BtnAction::Color(i) => {
             let c = crate::model::PALETTE[i.min(crate::model::PALETTE.len() - 1)];
@@ -2383,7 +2522,7 @@ mod tests {
             appear: 1.0,
             lift: 0.0,
         };
-        draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, false, &fx);
+        draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, None, &fx);
         // Contextual property bar for the active Rect tool (replaces the width panel).
         let rect_style = ShapeStyle {
             fill: 1,
@@ -2399,7 +2538,9 @@ mod tests {
 
         // Toolbar buttons cover every tool, colour, width, undo/redo, pin, finish, cancel.
         let kinds: Vec<BtnAction> = tb.buttons.iter().map(|b| b.action).collect();
-        assert_eq!(kinds.len(), Tool::ALL.len() + PALETTE.len() + 7 + 3);
+        assert_eq!(kinds.len(), Tool::ALL.len() + 1 + 7 + 3);
+        assert!(kinds.contains(&BtnAction::ColorOpen));
+        assert!(!kinds.iter().any(|k| matches!(k, BtnAction::Color(_))));
         assert!(kinds.contains(&BtnAction::Finish));
         assert!(kinds.contains(&BtnAction::Cancel));
         assert!(kinds.contains(&BtnAction::Pin));
@@ -2413,6 +2554,26 @@ mod tests {
         }
         assert_eq!(hit_toolbar(&tb, tb.buttons[0].rect.x + 2, tb.buttons[0].rect.y + 2), Some(0));
         assert_eq!(hit_toolbar(&tb, 0, 0), None);
+
+        // Colour panel: one chip per palette colour, centred over the colour button.
+        let color_anchor = tb
+            .buttons
+            .iter()
+            .find(|b| b.action == BtnAction::ColorOpen)
+            .map(|b| b.rect.x + b.rect.w / 2)
+            .unwrap();
+        let cpanel = layout_color_panel(&tb, sw, sh, color_anchor);
+        assert_eq!(cpanel.buttons.len(), PALETTE.len());
+        for (i, b) in cpanel.buttons.iter().enumerate() {
+            assert_eq!(b.action, BtnAction::Color(i));
+            assert_eq!(hit_panel(&cpanel, b.rect.x + 1, b.rect.y + 1), Some(i));
+        }
+        assert!(cpanel.rect.x >= 6 && cpanel.rect.x + cpanel.rect.w <= sw - 6);
+        assert!(cpanel.rect.y >= 6 && cpanel.rect.y + cpanel.rect.h <= sh - 6);
+        assert!(cpanel.rect.bottom() <= tb.pill.y || cpanel.rect.y >= tb.pill.bottom());
+        assert!(cpanel.rect.w < 300, "compact palette panel");
+        // The collapsed colour button shortens the bar noticeably.
+        assert!(tb.pill.w < 870, "toolbar width {} too wide", tb.pill.w);
 
         // Width panel: 4 buttons, hit-testable, on screen, never overlapping the pill.
         assert_eq!(panel.buttons.len(), STROKE_WIDTHS.len());
@@ -2592,7 +2753,7 @@ mod tests {
             copy_pixmap(&mut frame, &base);
             draw_shapes(&mut frame, &shapes, None, 0.0, 0.0, &base);
             draw_selection_chrome(&mut frame, &sel, true);
-            draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, false, &fx);
+            draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, None, &fx);
             let mut buf = Vec::new();
             to_bgra(&frame, &mut buf);
             let t0 = Instant::now();
@@ -2603,7 +2764,7 @@ mod tests {
                 copy_pixmap(&mut frame, &base);
                 draw_shapes(&mut frame, &shapes, None, 0.0, 0.0, &base);
                 draw_selection_chrome(&mut frame, &sel, true);
-                draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, false, &fx);
+                draw_toolbar(&mut frame, &tb, Tool::Rect, 3, 7.0, true, false, None, &fx);
             }
             let full_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
             let t0 = Instant::now();
