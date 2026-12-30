@@ -27,11 +27,12 @@
 //!   scroll_done | scroll_cancel                      click ✓ / ✕ on the scrolling capture bar
 //!   record_done | record_cancel | record_pause       click ✓ / ✕ / ⏸ on the recording bar
 
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::thread::sleep;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const MK_LBUTTON: usize = 0x0001;
@@ -270,6 +271,32 @@ fn main() {
                     let (x, y) = parse_pair(arg.unwrap());
                     PostMessageW(h, WM_MOUSEMOVE, 0, lp(x, y));
                     sleep(Duration::from_millis(60));
+                }
+                "cursor" => {
+                    // Ask the overlay to re-run its WM_SETCURSOR handler for
+                    // HTCLIENT, then read the cursor shared with its input queue.
+                    let tid = GetWindowThreadProcessId(h, null_mut());
+                    let me = GetCurrentThreadId();
+                    AttachThreadInput(me, tid, 1);
+                    PostMessageW(h, WM_SETCURSOR, h as usize, 1);
+                    sleep(Duration::from_millis(150));
+                    let cur = GetCursor();
+                    AttachThreadInput(me, tid, 0);
+                    let cross = LoadCursorW(null_mut(), IDC_CROSS);
+                    let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+                    let hand = LoadCursorW(null_mut(), IDC_HAND);
+                    let kind = if cur.is_null() {
+                        "none"
+                    } else if cur == cross {
+                        "cross"
+                    } else if cur == arrow {
+                        "arrow"
+                    } else if cur == hand {
+                        "hand"
+                    } else {
+                        "custom"
+                    };
+                    println!("cursor {kind}");
                 }
                 "drag" => {
                     let (a, b, c, d) = parse_quad(arg.unwrap());

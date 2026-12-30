@@ -23,6 +23,7 @@
 mod capture;
 mod cli;
 mod config;
+mod cursor;
 mod deliver;
 mod geom;
 mod gif;

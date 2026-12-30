@@ -1,7 +1,7 @@
 //! Full-screen capture overlay: frozen desktop + dim mask, box selection,
 //! annotation editing, toolbar, style bar, inline text editor and export.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr::null_mut;
@@ -43,6 +43,25 @@ const HINT_IN_MS: f32 = 320.0;
 
 const IDC_MSG_CROSS: PCWSTR = IDC_CROSS;
 const IDC_MSG_ARROW: PCWSTR = IDC_ARROW;
+
+thread_local! {
+    /// Custom eraser cursor, created once per UI thread and kept for the
+    /// lifetime of the process.
+    static ERASER_CURSOR: Cell<HCURSOR> = const { Cell::new(null_mut()) };
+}
+
+/// Eraser cursor for the Eraser tool. Returns null when the custom cursor
+/// could not be created so the caller can fall back to the system crosshair.
+fn eraser_cursor() -> HCURSOR {
+    ERASER_CURSOR.with(|slot| {
+        let mut h = slot.get();
+        if h.is_null() {
+            h = crate::cursor::create_eraser_cursor();
+            slot.set(h);
+        }
+        h
+    })
+}
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
@@ -1842,17 +1861,25 @@ unsafe extern "system" fn overlay_wndproc(
                 if hit == HTCLIENT {
                     let over_control =
                         s.hover_btn.is_some() || s.style_hover.is_some() || s.prop_inside;
+                    let eraser_active = s.stage == Stage::Adjust && s.tool == Tool::Eraser;
                     let cursor = if over_control {
-                        IDC_HAND
+                        LoadCursorW(null_mut(), IDC_HAND)
+                    } else if eraser_active {
+                        let custom = eraser_cursor();
+                        if custom.is_null() {
+                            LoadCursorW(null_mut(), IDC_MSG_CROSS)
+                        } else {
+                            custom
+                        }
                     } else if s.stage == Stage::Select
                         || s.tool.is_drawing()
                         || s.tool == Tool::Eraser
                     {
-                        IDC_MSG_CROSS
+                        LoadCursorW(null_mut(), IDC_MSG_CROSS)
                     } else {
-                        IDC_MSG_ARROW
+                        LoadCursorW(null_mut(), IDC_MSG_ARROW)
                     };
-                    SetCursor(LoadCursorW(null_mut(), cursor));
+                    SetCursor(cursor);
                     handled = Some(1);
                 }
             }
