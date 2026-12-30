@@ -137,17 +137,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustshot"
-version = "0.8.0"
-dependencies = [
- "serde",
- "serde_json",
- "tiny-skia",
- "windows",
- "windows-sys",
-]
-
-[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -195,6 +184,17 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "snowshot"
+version = "0.8.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tiny-skia",
+ "windows",
+ "windows-sys",
+]
 
 [[package]]
 name = "strict-num"

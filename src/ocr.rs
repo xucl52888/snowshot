@@ -232,7 +232,7 @@ pub fn handle_selection(crop: Pixmap, hint_x: i32, hint_y: i32) {
                     crate::log(&format!("error: {e}"));
                 }
                 if !errors.is_empty() {
-                    eprintln!("rustshot: {}", errors.join("; "));
+                    eprintln!("snowshot: {}", errors.join("; "));
                 }
                 crate::cli_finished(if errors.is_empty() { EXIT_OK } else { EXIT_FAILED });
             } else {
@@ -242,7 +242,7 @@ pub fn handle_selection(crop: Pixmap, hint_x: i32, hint_y: i32) {
         Err(e) => {
             crate::log(&format!("ocr failed: {e}"));
             if run.cli || run.ocr {
-                eprintln!("rustshot: {e}");
+                eprintln!("snowshot: {e}");
                 crate::cli_finished(EXIT_FAILED);
             } else {
                 crate::show_error(&format!("文字识别失败：{e}"));
@@ -255,8 +255,8 @@ pub fn handle_selection(crop: Pixmap, hint_x: i32, hint_y: i32) {
 // Result window
 // ---------------------------------------------------------------------------
 
-const OCR_CLASS: &str = "RustShotOcrWindow";
-const OCR_TITLE: &str = "RustShot OCR";
+const OCR_CLASS: &str = "SnowShotOcrWindow";
+const OCR_TITLE: &str = "SnowShot OCR";
 const HEADER_H: i32 = 52;
 /// Dark text-well colour as a GDI COLORREF (0x00BBGGRR) and its brush.
 const WELL_COLORREF: u32 = 0x0017_1211;
@@ -828,6 +828,6 @@ mod tests {
         assert_eq!(tidy_line("你好  World 世界"), "你好  World 世界");
         assert_eq!(tidy_line("你好 世界   "), "你好世界");
         assert_eq!(tidy_line(""), "");
-        assert_eq!(tidy_line("RustShot"), "RustShot");
+        assert_eq!(tidy_line("SnowShot"), "SnowShot");
     }
 }

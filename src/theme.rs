@@ -1,4 +1,4 @@
-//! Visual design tokens shared by every self-drawn RustShot surface, plus a
+//! Visual design tokens shared by every self-drawn SnowShot surface, plus a
 //! few tiny colour / motion helpers. Keeping them in one place is what makes
 //! the overlay, control bars, OCR window and pins read as one product.
 

@@ -1,9 +1,18 @@
-# RustShot
+# SnowShot
+
+[![CI](https://github.com/xucl52888/snowshot/actions/workflows/ci.yml/badge.svg)](https://github.com/xucl52888/snowshot/actions/workflows/ci.yml)
+[![Release](https://github.com/xucl52888/snowshot/actions/workflows/release.yml/badge.svg)](https://github.com/xucl52888/snowshot/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2B%20x64-0078D6.svg)](#)
+
+> 单文件 1.3 MB 的原生 Rust 截图 / 长截图 / OCR / 录屏工具，纯自研 Win32 自绘界面——无 WebView、无 GUI 框架、无运行时依赖。
+
+从 [Releases](https://github.com/xucl52888/snowshot/releases/latest) 下载 `SnowShot.exe`，双击即用。
 
 一个参考 [SnowAir](https://github.com/CM-idea/SnowAir) 的交互与取舍、用 **原生 Rust（无 WebView）** 实现的轻量截图工具。
 Windows 10 1809+ / 11 x64，单个 exe 约 **1.31 MB**，常驻托盘、F1 截图，也可作为命令行工具被宿主程序（如 Electron 的 Lightbox）直接调起。
 
-> 当前版本 0.8.0 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」+ M4「录屏（H.264 MP4，仅画面无声音；0.4.1 码率/档位优化，0.4.2 恒定 QP，0.4.3 长截图拼接增强，0.4.4 长截图自动滚动）」+ 0.5.0「自绘 UI 视觉与动效升级」+ 0.5.1「工具栏改为 SnowAir 风格平面样式（无投影）」+ 0.6.0「工具属性栏（二级选项菜单）与形状样式」+ 0.6.1「录屏完成后选择保存位置」+ 0.6.2「录屏抓帧性能优化」+ 0.6.3「截图覆盖层 P0 性能优化（快速压暗 / 向量化 BGRA / 舞台缓存 + 脏矩形刷新）」+ 0.6.4「长截图抓帧与拼接移到后台工作线程（P1）」+ 0.7.0「录屏新增 GIF 输出（自研无依赖 GIF89a 编码器）」+ 0.7.1「工具条新增 GIF 录制按钮」+ 0.7.2「调色板合并为单个颜色按钮 + 弹出面板（工具条缩短 144px）」+ 0.8.0「工具条/样式条按参考图重做（三组细线图标 + 常驻线宽/调色板样式条，宽度 764px）」。纯自研代码，未包含 SnowAir 的任何源码或二进制。
+> 当前版本 0.8.0 = M1「截图闭环」+ M2「标注增强 / 贴图 / 历史 / CLI」+ M3「长截图（滚动拼接）/ OCR」+ M4「录屏（H.264 MP4，仅画面无声音；0.4.1 码率/档位优化，0.4.2 恒定 QP，0.4.3 长截图拼接增强，0.4.4 长截图自动滚动）」+ 0.5.0「自绘 UI 视觉与动效升级」+ 0.5.1「工具栏改为 SnowAir 风格平面样式（无投影）」+ 0.6.0「工具属性栏（二级选项菜单）与形状样式」+ 0.6.1「录屏完成后选择保存位置」+ 0.6.2「录屏抓帧性能优化」+ 0.6.3「截图覆盖层 P0 性能优化（快速压暗 / 向量化 BGRA / 舞台缓存 + 脏矩形刷新）」+ 0.6.4「长截图抓帧与拼接移到后台工作线程（P1）」+ 0.7.0「录屏新增 GIF 输出（自研无依赖 GIF89a 编码器）」+ 0.7.1「工具条新增 GIF 录制按钮」+ 0.7.2「调色板合并为单个颜色按钮 + 弹出面板（工具条缩短 144px）」+ 0.8.0「工具条/样式条按参考图重做（三组细线图标 + 常驻线宽/调色板样式条，宽度 764px）」。纯自研代码，未包含 SnowAir 的任何源码或二进制。项目代号原为 RustShot，公开仓库定名 SnowShot 后已统一更名（程序名 / 配置目录 `%APPDATA%\SnowShot` / 日志名同步调整）。
 
 ## 功能
 
@@ -52,7 +61,7 @@ Windows 10 1809+ / 11 x64，单个 exe 约 **1.31 MB**，常驻托盘、F1 截�
 - 完成：`Enter` / 双击选区 / `Ctrl+C` / 绿色 ✓ → 剪贴板（CF_DIB）+ PNG
 - 取消：`Esc` / 红色 ✕ / 右键 / 关闭窗口
 - **贴图**：工具条图钉按钮（或 `--pin`）把结果钉在屏幕上：拖动移动、滚轮缩放（0.1x–8x）、双击 / `Esc` / 右上角 × 关闭；右键菜单「复制图片 / 另存为... / 关闭」
-- **历史记录**：每次托盘截图记入 `%APPDATA%\RustShot\history.json`（默认 30 条）；托盘右键「最近截图」子菜单点击即复制回剪贴板，另有「打开历史文件夹」
+- **历史记录**：每次托盘截图记入 `%APPDATA%\SnowShot\history.json`（默认 30 条）；托盘右键「最近截图」子菜单点击即复制回剪贴板，另有「打开历史文件夹」
 
 **长截图（M3，滚动拼接）**
 - 入口：托盘右键「长截图」、CLI `--scroll`，或框选后点工具条上的「长截图」按钮（虚线框 + 上下箭头图标）
@@ -82,8 +91,8 @@ Windows 10 1809+ / 11 x64，单个 exe 约 **1.31 MB**，常驻托盘、F1 截�
 - 控制条：红点闪烁 + 计时（有 `--duration` 时显示 `当前 / 上限`）+ ⏸/▶ 暂停继续 + ✓ 完成 + ✕ 取消；区域四周红色 4px 框线；`Enter` 完成、`Esc` 取消、右键取消；到时长上限自动保存
 - 恒帧率策略：抓屏落后时用上一帧补齐缺失的帧槽，视频时长与真实录制时间一致；暂停期间不计时也不编码
 - **抓帧性能优化（0.6.2）**：录屏改用可复用的 `CaptureSurface`（一个内存 DC + 预建 32bpp top-down DIB section，每帧只做一次 `BitBlt`，省掉每帧创建位图 / `GetDIBits` 回读 / 两份 15MB 级 RGBA 缓冲分配与 BGRA→RGBA 整帧拷贝），并新增 `bgra_to_nv12` 从 DIB 直接转 NV12。日志新增 `record pacing: frames=… captures=… dupes=… avg_ms cap/conv/write` 节拍诊断。2560×1440 实测：优化前每帧抓帧约 51ms（20fps 下 8 秒只真实抓到 132/160 帧、补 28 重复帧），优化后约 31ms + 转换 8.6ms，20fps 下 6 秒 120/120 帧抓满、零重复；1920×1080@20fps 连续 30 秒 600/600 帧零重复（文件约 31MB，折算 10 分钟约 0.6GB）；1920×1080@30fps 也零重复；2560×1440@30/60fps 全屏仍会以重复帧补槽（约 42ms/帧 > 33ms/16.7ms 帧预算），建议 2K 全屏用 20fps 或缩小录制区域
-- 输出：`--output` 指定路径（无扩展名也会按 MP4 写入），否则 `图片\RustShot\Record_时间戳.mp4`
-- **录屏完成后选择保存位置（0.6.1，仅托盘 / 界面模式）**：录制期间先写入临时目录 `%TEMP%\RustShot\Record_时间戳.mp4`；停止后弹出「保存录屏」系统另存为对话框，默认定位到配置的截图目录（默认 `图片\RustShot`）并填好文件名，可改目录 / 文件名（`MP4 视频` 过滤器，省略扩展名自动补 `.mp4`）。确认后把临时文件移动（跨卷自动回退复制+删除）到所选位置，并在托盘气泡通知最终路径；在对话框里按取消 / `Esc` 时不会丢文件，自动回退保存到默认目录（重名自动加 `_2`、`_3` 后缀）；取消录制（✕ / `Esc`）仍直接删除临时文件、不弹框；CLI `--record` 与显式 `--output` 保持原行为（直接写入目标路径、不弹对话框）
+- 输出：`--output` 指定路径（无扩展名也会按 MP4 写入），否则 `图片\SnowShot\Record_时间戳.mp4`
+- **录屏完成后选择保存位置（0.6.1，仅托盘 / 界面模式）**：录制期间先写入临时目录 `%TEMP%\SnowShot\Record_时间戳.mp4`；停止后弹出「保存录屏」系统另存为对话框，默认定位到配置的截图目录（默认 `图片\SnowShot`）并填好文件名，可改目录 / 文件名（`MP4 视频` 过滤器，省略扩展名自动补 `.mp4`）。确认后把临时文件移动（跨卷自动回退复制+删除）到所选位置，并在托盘气泡通知最终路径；在对话框里按取消 / `Esc` 时不会丢文件，自动回退保存到默认目录（重名自动加 `_2`、`_3` 后缀）；取消录制（✕ / `Esc`）仍直接删除临时文件、不弹框；CLI `--record` 与显式 `--output` 保持原行为（直接写入目标路径、不弹对话框）
 - 托盘模式完成后弹气泡通知（路径/时长/大小）；托盘退出时若正在录制会先取消并清理
 - 不写图片历史、不进贴图；`--scroll` / `--record` 均无交互界面叠加到捕获区域（控制条默认放在区域外侧）
 
@@ -91,14 +100,28 @@ Windows 10 1809+ / 11 x64，单个 exe 约 **1.31 MB**，常驻托盘、F1 截�
 - 入口：框选后点工具条里的 **GIF 按钮**（录屏摄像机图标右侧的「GIF」圆角框图标，0.7.1）；托盘右键「录制 GIF（选区后开始）」；CLI `--gif` 或 `--format gif`（`--record --format gif` 亦可，单独 `--gif` 自动进入录屏模式）；或在 `config.json` 设 `"record_format": "gif"` 作为默认录屏格式。使用方式与录屏一致：选区 → 控制条（显示「GIF 录制中」）→ Enter/✓ 完成、Esc/✕ 取消、暂停、`--duration` 上限
 - 编码器 `src/gif.rs`（零第三方依赖）：GIF89a + NETSCAPE2.0 无限循环；每帧局部调色板（5-bit 直方图 + 中位切分 + 加权平均取色，首帧最多 256 色，差分帧最多 255 色 + 1 个透明索引）；与上一帧逐像素比较（行级 memcmp 快速跳过未变行），只编码变化像素的包围盒，盒内未变像素写透明索引并以 disposal=1 保留，静止画面只推进时间不产生新图；LZW 压缩（固定 8192 槽开放寻址哈希表、码宽 9→12 位、字典满自动 clear、255 字节子块）；1/100 秒时间轴：当前帧先缓冲，直到下一次变化（或结束时）才写入显示延迟，所有 delay 之和严格等于录制时长
 - 帧率：GIF 默认 **10fps**（`record_gif_fps`，5–30 可配；`--fps` 可覆盖，GIF 上限 30），MP4 默认仍为 20fps；暂停、时长上限、恒帧率补帧（落下的槽只推进时间并 `hold`）与 MP4 完全一致
-- 保存与取消：复用 0.6.1 流程——托盘模式写 `%TEMP%\RustShot\Record_时间戳.gif`，停止后弹「保存录屏」对话框（过滤器 `GIF 图片 (*.gif)`，默认文件名 `Record_时间戳.gif`），取消对话框回退默认目录，取消录制丢弃临时文件；CLI 默认 `图片\RustShot\Record_时间戳.gif` 或 `--output` 指定路径；托盘气泡标题「RustShot GIF 录制完成」
+- 保存与取消：复用 0.6.1 流程——托盘模式写 `%TEMP%\SnowShot\Record_时间戳.gif`，停止后弹「保存录屏」对话框（过滤器 `GIF 图片 (*.gif)`，默认文件名 `Record_时间戳.gif`），取消对话框回退默认目录，取消录制丢弃临时文件；CLI 默认 `图片\SnowShot\Record_时间戳.gif` 或 `--output` 指定路径；托盘气泡标题「SnowShot GIF 录制完成」
 - 实测（2560×1440，`record_target` 640×360 每 80ms 全画面变化）：10fps 录 3 秒 = 30 帧槽 / 29 张图 / 890KB，编码 5.1ms/帧（抓帧 44.5ms 由桌面合成决定）；含静态背景的 1400×600 区域录 2 秒 = 20 张差分帧，Pillow 13 独立解码确认静态区域逐帧不变、总时长 2000ms；静止画面录 2 秒 = 1 张图 + 2000ms 延迟，52KB；Pillow 解码校验帧数、delay 总和与合成像素全部正确；隔离环境 GUI 验证「GIF 录制中」控制条、另存为对话框预填 `.gif` 文件名、Esc 取消回退默认目录、录制中 Esc 取消退出码 2 且无残留文件
+
+## 持续集成与发版
+
+- **CI**（`.github/workflows/ci.yml`）：推送到 `main` 或提交 PR 时，在 `windows-latest` 上依次执行 `cargo clippy --release --all-targets`、`cargo build --release --all-targets`、`cargo test --release`，并把便携版 `snowshot.exe` 上传为构建产物（Actions → Artifacts）
+- **Release**（`.github/workflows/release.yml`）：推送 `v*` 标签（或在 Actions 里手动触发并填标签）时，先校验标签与 `Cargo.toml` 的 `version` 一致，再跑单测、构建 release、打包 `SnowShot-<版本>-windows-x64.zip`（含 `SnowShot.exe`、`README.md`、`LICENSE`）以及独立的 `SnowShot.exe` 与 `SHA256SUMS.txt`，最后自动创建 GitHub Release（发布说明由 GitHub 自动生成）
+- 发新版步骤：
+
+  ```bash
+  # 1. 把 Cargo.toml 的 version 改成新版本号（如 0.8.1）并提交
+  git add -A && git commit -m "release: v0.8.1"
+  # 2. 打标签并推送，Release 工作流自动发版
+  git tag v0.8.1
+  git push origin main --tags
+  ```
 
 ## 构建与测试
 
 ```bash
 cargo test                   # 70 个单测（另有 2 个 ignored 性能基准 bench_overlay_redraw / bench_scroll_capture）：几何 / 模型变换 / 撤销栈 / 配置 / CLI / 渲染导出 / 贴图缩放 / BGRA 向量化与局部转换 / 滚动拼接（含吸顶栏、小动画、快速跳转恢复、跨线程移交）/ OCR 文本整理 / 录屏 NV12（RGBA/BGRA 一致性）、码率、QP 与时长格式化 / 录屏移动与唯一保存路径 / 录屏格式与 GIF 帧率解析 / GIF 编码器（LZW 往返与字典重置、中位切分量化、帧差包围盒、带透明合成的完整 GIF 解码与时间轴校验）/ 主题色与缓动函数 / 属性栏布局与样式变体渲染
-cargo build --release        # 产物：target/release/rustshot.exe
+cargo build --release        # 产物：target/release/snowshot.exe
 cargo build --release --examples   # 冒烟驱动、测试靶程序与 MP4 解码校验工具
 ```
 
@@ -107,7 +130,7 @@ cargo build --release --examples   # 冒烟驱动、测试靶程序与 MP4 解�
 ## 命令行用法（供 Lightbox 等宿主调起）
 
 ```
-rustshot.exe [选项]
+snowshot.exe [选项]
 
   -o, --output <PATH>     结果写到指定路径：图片模式为 PNG；--ocr 模式为 UTF-8 文本文件
       --copy[=BOOL]       完成后写入剪贴板（省略 BOOL 等于 true；默认取 config.json）
@@ -137,8 +160,8 @@ Electron（Lightbox）集成示例：
 
 ```js
 const exe = app.isPackaged
-  ? path.join(process.resourcesPath, 'rustshot', 'rustshot.exe')
-  : path.join(__dirname, '../vendor/rustshot/rustshot.exe');
+  ? path.join(process.resourcesPath, 'snowshot', 'snowshot.exe')
+  : path.join(__dirname, '../vendor/snowshot/snowshot.exe');
 
 // 普通截图：交互框选 → 结果直接落到宿主指定的临时文件
 spawn(exe, ['--region', '--output', outPath, '--no-copy'], { windowsHide: true })
@@ -161,16 +184,16 @@ spawn(exe, ['--region', '--ocr', '--output', textFile, '--no-copy'], { windowsHi
 spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdout = 识别文本
 ```
 
-- 非交互截全屏：`rustshot.exe --fullscreen --output C:\tmp\shot.png --no-copy`
-- 钉在屏幕上给用户看：`rustshot.exe --fullscreen --pin` 或 `rustshot.exe --scroll --pin`（贴图关闭后退出 0）
+- 非交互截全屏：`snowshot.exe --fullscreen --output C:\tmp\shot.png --no-copy`
+- 钉在屏幕上给用户看：`snowshot.exe --fullscreen --pin` 或 `snowshot.exe --scroll --pin`（贴图关闭后退出 0）
 - 打包时把 exe 放到 `extraResources`（不要进 asar）；宿主调用时建议总是显式传 `--output` 与 `--copy=false` 以屏蔽全局配置影响
 - OCR 依赖系统已安装 OCR 语言包（Windows 设置 → 时间和语言 → 语言和区域 → 语言选项 → 光学字符识别）；缺失时返回退出码 3 并在 stderr 说明
 
 ## 托盘模式使用
 
-1. 双击 `rustshot.exe`（无参数）→ 托盘出现图标并注册热键（无主窗口）。
+1. 双击 `snowshot.exe`（无参数）→ 托盘出现图标并注册热键（无主窗口）。
 2. 按 `F1`、单击托盘图标，或再次运行 exe → 进入截图覆盖层。
-3. 拖出选区 → 工具条弹出 → 选工具绘制 → `Enter` 完成（剪贴板 + `图片\RustShot\Shot_时间戳.png` + 历史记录）。
+3. 拖出选区 → 工具条弹出 → 选工具绘制 → `Enter` 完成（剪贴板 + `图片\SnowShot\Shot_时间戳.png` + 历史记录）。
 4. 托盘右键 → 「长截图（选区后滚动自动拼接）」→ 框选滚动区域 → 滚动目标窗口 → ✓ / `Enter` 完成（结果保存、记入历史并自动贴图预览）。
 5. 托盘右键 → 「录屏（选区后开始，无声音）」→ 框选区域 → 录制中可暂停/继续 → ✓ / `Enter` 完成（保存 MP4 并弹托盘通知）；✕ / `Esc` 取消并删除文件。
 6. 框选后点工具条 GIF 按钮 → 直接开始 GIF 录制（10fps，控制条显示「GIF 录制中」）→ ✓ / `Enter` 完成并保存 `.gif`；✕ / `Esc` 取消并删除临时文件。
@@ -195,7 +218,7 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 
 > `F1` 若被其他软件（如 SnowAir）占用，日志会记录 `RegisterHotKey failed`；改 `config.json` 里的 `hotkey` 后重启即可（支持 `F1`–`F24`、单个字母、`PrintScreen`）。
 
-## 配置 `%APPDATA%\RustShot\config.json`
+## 配置 `%APPDATA%\SnowShot\config.json`
 
 ```json
 {
@@ -212,14 +235,14 @@ spawn(exe, ['--primary', '--ocr', '--no-copy'], { windowsHide: true }); // stdou
 }
 ```
 
-- `save_dir` 留空 = `%USERPROFILE%\Pictures\RustShot`；首次运行自动生成配置文件。
+- `save_dir` 留空 = `%USERPROFILE%\Pictures\SnowShot`；首次运行自动生成配置文件。
 - `record_encoder`：录屏编码器，`"auto"`（默认，允许使用硬件编码器，画质更好）或 `"software"`（强制 Microsoft 软件编码器，画质较低但兼容性最好）。
 - `record_qp`：录屏恒定 QP，默认 `10`（1–51，越小越清晰、动态画面体积越大；`0` 关闭恒定 QP 回到纯码率 VBR）。
 - `record_format`：录屏默认格式，`"mp4"`（默认）或 `"gif"`；托盘「录屏」与工具条录屏按钮使用该默认值，托盘「录制 GIF」与 CLI `--gif` / `--format` 可单次覆盖。
 - `record_gif_fps`：GIF 录制帧率，默认 `10`（有效范围 5–30，越界回退 10）。
 - 仅想复制不落盘：`"save_to_file": false`（截图仍会存入 `history\` 供托盘「最近截图」复制）。
 - `history_limit`：历史条数上限，`0` 关闭历史；掉出列表且位于 `history\` 内的存档会被清理，用户目录里的原图不会被删。
-- 日志：`%APPDATA%\RustShot\rustshot.log`。
+- 日志：`%APPDATA%\SnowShot\snowshot.log`。
 
 ## 代码结构
 
@@ -255,17 +278,17 @@ export APPDATA=%CD%\.smoke\appdata       # 隔离真实配置
 
 # 长截图：启动靶窗口 → CLI 滚动模式 → 驱动脚本框选、滚动 10 次、点 ✓
 .\target\release\examples\scroll_target.exe &
-.\target\release\rustshot.exe --scroll --output .smoke\out\long.png --no-copy &
+.\target\release\snowshot.exe --scroll --output .smoke\out\long.png --no-copy &
 .\target\release\examples\drive_overlay.exe --sel 450,130,950,450 wait:600 vscroll:10 wait:600 scroll_done
 
 # OCR：文字靶窗口 → 框选 → Enter → 文本写入文件
 .\target\release\examples\ocr_target.exe &
-.\target\release\rustshot.exe --region --ocr --output .smoke\out\ocr.txt --no-copy &
+.\target\release\snowshot.exe --region --ocr --output .smoke\out\ocr.txt --no-copy &
 .\target\release\examples\drive_overlay.exe --sel 110,110,960,420 enter
 
 # 录屏：动态靶窗口 → 框选 → 录 2 秒自动停 → 解码校验一帧
 .\target\release\examples\record_target.exe &
-.\target\release\rustshot.exe --record --output .smoke\out\rec.mp4 --fps 15 --duration 2 &
+.\target\release\snowshot.exe --record --output .smoke\out\rec.mp4 --fps 15 --duration 2 &
 .\target\release\examples\drive_overlay.exe --sel 450,130,950,430 record wait:3400
 .\target\release\examples\mp4_frame.exe .smoke\out\rec.mp4 .smoke\out\frame0.png 0
 ```

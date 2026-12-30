@@ -2377,7 +2377,7 @@ mod tests {
                 4.0,
             ),
             Shape::mosaic(vec![(450.0, 240.0), (530.0, 240.0), (530.0, 265.0)]),
-            Shape::text(100.0, 300.0, "截图测试 RustShot 123".into(), 22.0, PALETTE[4]),
+            Shape::text(100.0, 300.0, "截图测试 SnowShot 123".into(), 22.0, PALETTE[4]),
             Shape::number(300.0, 320.0, 1, PALETTE[0]),
             Shape::number(340.0, 320.0, 12, PALETTE[3]),
             Shape::number(390.0, 320.0, 7, PALETTE[1]),
@@ -2744,7 +2744,7 @@ mod tests {
         assert!(hit_shape(&num, 100.0, 110.0, 0.0));
         assert!(!hit_shape(&num, 100.0, 130.0, 0.0));
 
-        let txt = Shape::text(30.0, 30.0, "RustShot 截图".into(), 20.0, PALETTE[0]);
+        let txt = Shape::text(30.0, 30.0, "SnowShot 截图".into(), 20.0, PALETTE[0]);
         assert!(hit_shape(&txt, 35.0, 38.0, 2.0));
         assert!(!hit_shape(&txt, 300.0, 300.0, 2.0));
     }

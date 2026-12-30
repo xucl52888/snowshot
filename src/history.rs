@@ -1,5 +1,5 @@
-//! Screenshot history: `%APPDATA%\RustShot\history.json` plus PNG copies in
-//! `%APPDATA%\RustShot\history\` for captures that were not saved elsewhere.
+//! Screenshot history: `%APPDATA%\SnowShot\history.json` plus PNG copies in
+//! `%APPDATA%\SnowShot\history\` for captures that were not saved elsewhere.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -84,7 +84,7 @@ mod tests {
 
     #[test]
     fn prune_only_removes_files_inside_history_dir() {
-        let dir = std::env::temp_dir().join(format!("rustshot-hist-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("snowshot-hist-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let inside = dir.join("a.png");
         let outside = dir.join("keep").join("b.png");

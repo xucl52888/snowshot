@@ -25,8 +25,8 @@ use crate::render::{self, BtnAction, PropBar, StyleBar, StyleHit, Toolbar, Toolb
 use crate::text;
 use crate::theme;
 
-const OVERLAY_CLASS: &str = "RustShotOverlay";
-const OVERLAY_TITLE: &str = "RustShot Overlay";
+const OVERLAY_CLASS: &str = "SnowShotOverlay";
+const OVERLAY_TITLE: &str = "SnowShot Overlay";
 const EDIT_CLASS: &str = "EDIT";
 
 const WM_APP_TEXT_COMMIT: u32 = WM_APP + 50;
@@ -1902,7 +1902,7 @@ unsafe extern "system" fn overlay_wndproc(
                 action => {
                     if !s.errors.is_empty() && !run.cli {
                         let msg = s.errors.join("\n");
-                        let title = wide("RustShot");
+                        let title = wide("SnowShot");
                         let text = wide(&msg);
                         MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
                     }

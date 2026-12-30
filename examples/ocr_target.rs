@@ -57,7 +57,7 @@ fn paint(hwnd: HWND) {
                 "这是一段用于测试录屏清晰度的小号界面文字：截屏与录制工具应当保留细笔画与抗锯齿边缘。",
                 "The quick brown fox jumps over the lazy dog 0123456789 — crisp UI text needs enough bitrate.",
                 "设置中心 · 功能设置 · 录屏 · 鼠标穿透 · 帧率 20 · 编码器 software · 画质优先",
-                "中文标点：，。！？；：“”‘’（）【】《》——……  中英混排 RustShot v0.4.0 (H.264 High)",
+                "中文标点：，。！？；：“”‘’（）【】《》——……  中英混排 SnowShot v0.4.0 (H.264 High)",
             ];
             let mut y = 18;
             let line_h = px + 12;
@@ -77,7 +77,7 @@ fn paint(hwnd: HWND) {
                 k += 1;
             }
         } else {
-            let lines = ["你好，世界！Hello RustShot", "OCR 文字识别测试 2026"];
+            let lines = ["你好，世界！Hello SnowShot", "OCR 文字识别测试 2026"];
             let mut y = 60;
             for line in lines {
                 let w = wide(line);
@@ -115,7 +115,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 fn main() {
     unsafe {
         let hinstance = GetModuleHandleW(null_mut());
-        let cls = wide("RustShotOcrTarget");
+        let cls = wide("SnowShotOcrTarget");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -131,7 +131,7 @@ fn main() {
             hIconSm: null_mut(),
         };
         RegisterClassExW(&wc);
-        let title = wide("RustShot OCR Target");
+        let title = wide("SnowShot OCR Target");
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls.as_ptr(),

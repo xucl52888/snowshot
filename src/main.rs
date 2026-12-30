@@ -1,4 +1,4 @@
-//! RustShot — a tiny native screenshot tool (Windows, Rust, no WebView).
+//! SnowShot — a tiny native screenshot tool (Windows, Rust, no WebView).
 //!
 //! Architecture:
 //!   main.rs     controller (hidden window): tray, global hotkey, CLI dispatch
@@ -16,7 +16,7 @@
 //!   text.rs     GDI glyph rasterisation (CJK + IME friendly, cached)
 //!   model.rs    annotation shapes + snapshot undo/redo store
 //!   geom.rs     pure rectangle / handle geometry
-//!   config.rs   %APPDATA%\RustShot\config.json
+//!   config.rs   %APPDATA%\SnowShot\config.json
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -67,9 +67,9 @@ static RUN: OnceLock<cli::RunOptions> = OnceLock::new();
 /// Exit code waiting to be delivered once all pin windows are closed; -1 = none.
 static CLI_PENDING: AtomicI32 = AtomicI32::new(-1);
 
-const CTRL_CLASS: &str = "RustShotController";
-const CTRL_TITLE: &str = "RustShot";
-const MUTEX_NAME: &str = "Local\\RustShot.SingleInstance.v1";
+const CTRL_CLASS: &str = "SnowShotController";
+const CTRL_TITLE: &str = "SnowShot";
+const MUTEX_NAME: &str = "Local\\SnowShot.SingleInstance.v1";
 
 const WM_TRAY: u32 = WM_APP + 10;
 const WM_TRIGGER: u32 = WM_APP + 11;
@@ -150,23 +150,23 @@ pub fn cli_try_quit() {
     }
 }
 
-/// Append a line to `%APPDATA%\RustShot\rustshot.log`. Never panics.
+/// Append a line to `%APPDATA%\SnowShot\snowshot.log`. Never panics.
 pub fn log(msg: &str) {
     if cfg!(debug_assertions) {
-        eprintln!("[rustshot] {msg}");
+        eprintln!("[snowshot] {msg}");
     }
     let dir = config::config_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let path = dir.join("rustshot.log");
+    let path = dir.join("snowshot.log");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{msg}");
     }
 }
 
 pub fn show_error(msg: &str) {
-    let title = wide("RustShot");
+    let title = wide("SnowShot");
     let text = wide(msg);
     unsafe {
         MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
@@ -178,7 +178,7 @@ pub fn show_error(msg: &str) {
 fn report_error(msg: &str) {
     log(&format!("error: {msg}"));
     if run_opts().cli {
-        eprintln!("rustshot: {msg}");
+        eprintln!("snowshot: {msg}");
     } else {
         show_error(msg);
     }
@@ -210,7 +210,7 @@ fn run_cli(args: &[String]) -> i32 {
     let opts = match cli::parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("rustshot: {e}\n\n{}", cli::usage());
+            eprintln!("snowshot: {e}\n\n{}", cli::usage());
             return cli::EXIT_USAGE;
         }
     };
@@ -219,7 +219,7 @@ fn run_cli(args: &[String]) -> i32 {
         return cli::EXIT_OK;
     }
     if opts.version {
-        println!("rustshot {}", env!("CARGO_PKG_VERSION"));
+        println!("snowshot {}", env!("CARGO_PKG_VERSION"));
         return cli::EXIT_OK;
     }
 
@@ -476,7 +476,7 @@ fn tray_add(hwnd: HWND, hotkey: &str) -> bool {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-        let tip: Vec<u16> = format!("RustShot · {hotkey} 截图").encode_utf16().collect();
+        let tip: Vec<u16> = format!("SnowShot · {hotkey} 截图").encode_utf16().collect();
         for (i, u) in tip.iter().take(127).enumerate() {
             nid.szTip[i] = *u;
         }

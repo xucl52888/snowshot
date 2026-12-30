@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.8.0)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows-x64:
+    name: Windows x64 · build & publish
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v$TAG" ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG"
+
+      - name: Check tag matches Cargo.toml version
+        shell: bash
+        run: |
+          CARGO_VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ "$CARGO_VER" != "${{ steps.ver.outputs.version }}" ]; then
+            echo "::error::Tag ${{ steps.ver.outputs.tag }} does not match Cargo.toml version $CARGO_VER"
+            exit 1
+          fi
+
+      - name: Unit tests
+        run: cargo test --release --locked
+
+      - name: Build release executable
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $stage = "dist/SnowShot-$ver-windows-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/release/snowshot.exe "$stage/SnowShot.exe"
+          Copy-Item README.md, LICENSE "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/SnowShot-$ver-windows-x64.zip" -Force
+          Copy-Item target/release/snowshot.exe "dist/SnowShot.exe"
+          $hash = (Get-FileHash "dist/SnowShot.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  SnowShot.exe" | Set-Content -Encoding ascii "dist/SHA256SUMS.txt"
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          extra=()
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            extra+=(--target "${GITHUB_SHA}")
+          fi
+          gh release create "$TAG" \
+            "dist/SnowShot-${VER}-windows-x64.zip" \
+            "dist/SnowShot.exe" \
+            "dist/SHA256SUMS.txt" \
+            --title "SnowShot $TAG" \
+            --generate-notes \
+            "${extra[@]}"

@@ -1,4 +1,4 @@
-//! Manual end-to-end driver for a running RustShot overlay (no physical mouse
+//! Manual end-to-end driver for a running SnowShot overlay (no physical mouse
 //! needed): posts mouse/keyboard messages straight to the overlay window.
 //!
 //!   cargo run --example drive_overlay -- [--sel x0,y0,x1,y1] <cmd>...
@@ -157,7 +157,7 @@ fn main() {
         }
     }
 
-    let cls = wide("RustShotOverlay");
+    let cls = wide("SnowShotOverlay");
     unsafe {
         let h = FindWindowW(cls.as_ptr(), null());
         if h.is_null() {
@@ -274,7 +274,7 @@ fn main() {
                     if edit.is_null() {
                         println!("edit child not found");
                     } else {
-                        let content = wide(arg.unwrap_or("你好 RustShot 文字工具"));
+                        let content = wide(arg.unwrap_or("你好 SnowShot 文字工具"));
                         SendMessageW(edit, WM_SETTEXT, 0, content.as_ptr() as isize);
                         sleep(Duration::from_millis(100));
                         PostMessageW(edit, WM_KEYDOWN, 0x0D, 0);
@@ -336,7 +336,7 @@ fn main() {
                         Some((a, b)) => (a.parse::<i32>().unwrap(), b.parse::<u64>().unwrap()),
                         None => (raw.parse::<i32>().unwrap(), 260),
                     };
-                    let cls = wide("RustShotScrollTarget");
+                    let cls = wide("SnowShotScrollTarget");
                     let target = FindWindowW(cls.as_ptr(), null());
                     if target.is_null() {
                         println!("scroll target window not found");
@@ -350,7 +350,7 @@ fn main() {
                     }
                 }
                 "record_done" | "record_cancel" | "record_pause" => {
-                    let cls = wide("RustShotRecordBar");
+                    let cls = wide("SnowShotRecordBar");
                     let bar = FindWindowW(cls.as_ptr(), null());
                     if bar.is_null() {
                         println!("record bar window not found");
@@ -366,7 +366,7 @@ fn main() {
                     }
                 }
                 "scroll_done" | "scroll_cancel" | "scroll_auto" => {
-                    let cls = wide("RustShotScrollBar");
+                    let cls = wide("SnowShotScrollBar");
                     let bar = FindWindowW(cls.as_ptr(), null());
                     if bar.is_null() {
                         println!("scroll bar window not found");

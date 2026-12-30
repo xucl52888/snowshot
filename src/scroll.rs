@@ -60,8 +60,8 @@ const MAX_FAILS: u32 = 12;
 const MAX_CANVAS_BYTES: usize = 192 * 1024 * 1024;
 const MAX_CANVAS_H: usize = 36000;
 
-const BAR_CLASS: &str = "RustShotScrollBar";
-const EDGE_CLASS: &str = "RustShotScrollEdge";
+const BAR_CLASS: &str = "SnowShotScrollBar";
+const EDGE_CLASS: &str = "SnowShotScrollEdge";
 
 // ---------------------------------------------------------------------------
 // Stitcher (pure logic, unit-tested)
@@ -1137,7 +1137,7 @@ impl ScrollWorker {
         let msgs: Arc<Mutex<Vec<WorkerMsg>>> = Arc::new(Mutex::new(Vec::new()));
         let (stop_w, msgs_w) = (stop.clone(), msgs.clone());
         let handle = thread::Builder::new()
-            .name("rustshot-scroll".into())
+            .name("snowshot-scroll".into())
             .spawn(move || worker_loop(region, stitcher, &stop_w, &msgs_w))
             .ok()?;
         Some(Self {
@@ -1227,7 +1227,7 @@ fn worker_loop(
                 moved: stitcher.last_moved_px(),
                 height: stitcher.height(),
             };
-            if std::env::var_os("RUSTSHOT_DBG").is_some() {
+            if std::env::var_os("SNOWSHOT_DBG").is_some() {
                 crate::log(&format!(
                     "scroll worker: frame {:?} height={} moved={} take_ms={:.2}",
                     res,
@@ -1926,7 +1926,7 @@ fn end_session(ok: bool) {
     }
     if !errors.is_empty() {
         if run.cli {
-            eprintln!("rustshot: {}", errors.join("; "));
+            eprintln!("snowshot: {}", errors.join("; "));
         } else {
             crate::show_error(&errors.join("\n"));
         }
@@ -2079,7 +2079,7 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             }
             edges[i] = h;
         }
-        let title = wide("RustShot Scroll");
+        let title = wide("SnowShot Scroll");
         let bar = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             bar_class().as_ptr(),

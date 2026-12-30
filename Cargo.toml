@@ -1,8 +1,12 @@
 [package]
-name = "rustshot"
+name = "snowshot"
 version = "0.8.0"
 edition = "2021"
-description = "A lightweight native screenshot tool written in Rust (inspired by SnowAir)"
+description = "SnowShot — a lightweight native Windows screenshot & screen-recording tool written in Rust (single exe, no WebView, no GUI framework)"
+license = "MIT"
+repository = "https://github.com/xucl52888/snowshot"
+homepage = "https://github.com/xucl52888/snowshot"
+readme = "README.md"
 
 [dependencies]
 windows-sys = { version = "0.59", features = [

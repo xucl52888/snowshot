@@ -21,8 +21,8 @@ use crate::overlay::present_pixmap;
 use crate::render;
 use crate::theme;
 
-const PIN_CLASS: &str = "RustShotPin";
-const PIN_TITLE: &str = "RustShot Pin";
+const PIN_CLASS: &str = "SnowShotPin";
+const PIN_TITLE: &str = "SnowShot Pin";
 const MIN_SCALE: f32 = 0.1;
 const MAX_SCALE: f32 = 8.0;
 const BADGE: i32 = 24;

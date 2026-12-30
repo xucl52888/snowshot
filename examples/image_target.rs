@@ -111,7 +111,7 @@ fn main() {
 
     unsafe {
         let hinstance = GetModuleHandleW(null_mut());
-        let cls = wide("RustShotImageTarget");
+        let cls = wide("SnowShotImageTarget");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,

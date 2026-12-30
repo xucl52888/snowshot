@@ -732,7 +732,7 @@ mod tests {
         b[(4 * w + 1) * 4 + 1] = 99;
         assert_eq!(diff_bbox(&a, &b, w, h), Some((1, 2, 5, 3)));
         // Alpha-only change still counts as changed (RGBA input is opaque anyway).
-        b[(0 * w + 0) * 4 + 3] = 1;
+        b[3] = 1;
         assert_eq!(diff_bbox(&a, &b, w, h), Some((0, 0, 6, 5)));
     }
 
@@ -845,7 +845,7 @@ mod tests {
     #[test]
     fn writer_encodes_diffed_frames_with_exact_timing() {
         let (w, h) = (10usize, 8usize);
-        let dir = std::env::temp_dir().join(format!("rustshot_gif_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("snowshot_gif_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.gif");
@@ -909,7 +909,7 @@ mod tests {
 
     #[test]
     fn writer_rejects_bad_input() {
-        let dir = std::env::temp_dir().join(format!("rustshot_gif_test2_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("snowshot_gif_test2_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.gif");

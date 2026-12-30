@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  windows-x64:
+    name: Windows x64 · build & test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets
+
+      - name: Build (release, all targets)
+        run: cargo build --release --locked --all-targets
+
+      - name: Unit tests
+        run: cargo test --release --locked
+
+      - name: Upload portable exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: snowshot-windows-x64
+          path: target/release/snowshot.exe
+          if-no-files-found: error

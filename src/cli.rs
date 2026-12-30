@@ -114,11 +114,11 @@ impl From<&CliOptions> for RunOptions {
 }
 
 pub fn usage() -> &'static str {
-    "RustShot - 原生 Rust 截图工具
+    "SnowShot - 原生 Rust 截图工具
 
 用法:
-  rustshot.exe                         常驻托盘，按热键（默认 F1）截图
-  rustshot.exe [选项]                  命令行模式（不进入托盘，不占用单实例互斥体）
+  snowshot.exe                         常驻托盘，按热键（默认 F1）截图
+  snowshot.exe [选项]                  命令行模式（不进入托盘，不占用单实例互斥体）
 
 选项:
   -o, --output <PATH>     把结果 PNG 写到指定路径（覆盖已有文件；不写入默认目录和历史）
@@ -150,9 +150,9 @@ pub fn usage() -> &'static str {
   3  抓屏、导出或写入失败
 
 示例:
-  rustshot.exe --fullscreen --output \"C:\\temp\\shot.png\" --copy=false
-  rustshot.exe --region --output shot.png --no-copy
-  rustshot.exe --fullscreen --pin
+  snowshot.exe --fullscreen --output \"C:\\temp\\shot.png\" --copy=false
+  snowshot.exe --region --output shot.png --no-copy
+  snowshot.exe --fullscreen --pin
 "
 }
 

@@ -116,8 +116,8 @@ const EDGE: i32 = 4;
 const TIMER_ID: usize = 1;
 const TICK_MS: u32 = 50;
 
-const BAR_CLASS: &str = "RustShotRecordBar";
-const EDGE_CLASS: &str = "RustShotRecordEdge";
+const BAR_CLASS: &str = "SnowShotRecordBar";
+const EDGE_CLASS: &str = "SnowShotRecordEdge";
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested, no Win32)
@@ -1186,7 +1186,7 @@ fn end_session(res: WorkerResult) {
         let _ = std::fs::remove_file(&res.path);
         crate::log(&format!("record failed: {err}"));
         if run.cli {
-            eprintln!("rustshot: {err}");
+            eprintln!("snowshot: {err}");
         } else {
             crate::show_error(&format!("录屏失败：{err}"));
         }
@@ -1245,9 +1245,9 @@ fn end_session(res: WorkerResult) {
     ));
     if !run.cli {
         let title = if res.format == RecordFormat::Gif {
-            "RustShot GIF 录制完成"
+            "SnowShot GIF 录制完成"
         } else {
-            "RustShot 录屏完成"
+            "SnowShot 录屏完成"
         };
         crate::tray_notify(
             title,
@@ -1448,7 +1448,7 @@ pub fn start(region: IRect, force_format: Option<RecordFormat>) {
     let prompt_save = !run.cli && run.output.is_none();
     let output = match run.output.clone() {
         Some(p) => p,
-        None if prompt_save => std::env::temp_dir().join("RustShot").join(&auto_name),
+        None if prompt_save => std::env::temp_dir().join("SnowShot").join(&auto_name),
         None => cfg.resolve_save_dir().join(&auto_name),
     };
     if let Some(parent) = output.parent() {
@@ -1457,7 +1457,7 @@ pub fn start(region: IRect, force_format: Option<RecordFormat>) {
                 let msg = format!("创建输出目录失败: {e}");
                 crate::log(&format!("record: {msg}"));
                 if run.cli {
-                    eprintln!("rustshot: {msg}");
+                    eprintln!("snowshot: {msg}");
                 } else {
                     crate::show_error(&msg);
                 }
@@ -1544,7 +1544,7 @@ pub fn start(region: IRect, force_format: Option<RecordFormat>) {
             }
             edges[i] = h;
         }
-        let title = wide("RustShot Record");
+        let title = wide("SnowShot Record");
         let bar = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             bar_class().as_ptr(),
@@ -1787,7 +1787,7 @@ mod tests {
 
     #[test]
     fn recording_move_and_unique_destination() {
-        let dir = std::env::temp_dir().join(format!("rustshot_rec_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("snowshot_rec_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.mp4");

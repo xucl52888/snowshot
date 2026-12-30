@@ -135,7 +135,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, _lparam:
 fn main() {
     unsafe {
         let hinstance = GetModuleHandleW(null_mut());
-        let cls = wide("RustShotScrollTarget");
+        let cls = wide("SnowShotScrollTarget");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -151,7 +151,7 @@ fn main() {
             hIconSm: null_mut(),
         };
         RegisterClassExW(&wc);
-        let title = wide("RustShot Scroll Target");
+        let title = wide("SnowShot Scroll Target");
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             cls.as_ptr(),

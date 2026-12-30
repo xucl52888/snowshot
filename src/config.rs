@@ -1,4 +1,4 @@
-//! User configuration: `%APPDATA%\RustShot\config.json`.
+//! User configuration: `%APPDATA%\SnowShot\config.json`.
 //! A missing or malformed file falls back to defaults (and is rewritten).
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// Global capture hotkey: "F1".."F24", single letter "A".."Z", or "PrintScreen".
     pub hotkey: String,
-    /// Where PNG files are written. Empty = `%USERPROFILE%\Pictures\RustShot`.
+    /// Where PNG files are written. Empty = `%USERPROFILE%\Pictures\SnowShot`.
     pub save_dir: String,
     /// Put the finished image on the clipboard.
     pub copy_to_clipboard: bool,
@@ -81,7 +81,7 @@ pub fn parse(text: &str) -> Config {
 pub fn config_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
-            return PathBuf::from(appdata).join("RustShot");
+            return PathBuf::from(appdata).join("SnowShot");
         }
     }
     std::env::current_exe()
@@ -131,7 +131,7 @@ impl Config {
         }
         if let Ok(profile) = std::env::var("USERPROFILE") {
             if !profile.is_empty() {
-                return Path::new(&profile).join("Pictures").join("RustShot");
+                return Path::new(&profile).join("Pictures").join("SnowShot");
             }
         }
         std::env::current_exe()
