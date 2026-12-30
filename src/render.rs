@@ -1178,7 +1178,10 @@ pub fn layout_toolbar(sel: &IRect, screen_w: i32, screen_h: i32) -> Toolbar {
     if py < 6 {
         py = 6;
     }
-    let mut px = sel.center_x() - pill_w / 2;
+    // Right-aligned with the selection: the toolbar's right edge tracks the
+    // selection's right edge, clamped to the screen when the selection is
+    // narrower than the toolbar or hugs the right side of the screen.
+    let mut px = sel.x + sel.w - pill_w;
     if px + pill_w > screen_w - 6 {
         px = screen_w - 6 - pill_w;
     }
@@ -2723,6 +2726,40 @@ mod tests {
             layout_prop_bar(&tb_top, Tool::Rect, &style, sw, sh, tb_top.pill.x + 40).unwrap();
         let sb_rect = layout_style_bar(&tb_top, sw, sh, style_spec(Tool::Rect)).unwrap();
         assert!(pb_rect.bar.y >= sb_rect.bar.bottom() + 4);
+    }
+
+    #[test]
+    fn toolbar_is_right_aligned_with_selection() {
+        let (sw, sh) = (1024, 600);
+        let tb0 = layout_toolbar(&IRect::new(200, 100, 400, 300), sw, sh);
+        let pill_w = tb0.pill.w;
+
+        // Wide-enough selection away from the edges: right edges line up.
+        for sel in [
+            IRect::new(60, 50, 760, 420),
+            IRect::new(200, 100, 600, 300),
+            IRect::new(300, 100, 700, 200),
+        ] {
+            let tb = layout_toolbar(&sel, sw, sh);
+            assert_eq!(tb.pill.x + tb.pill.w, sel.x + sel.w, "right edge for {sel:?}");
+            assert_ne!(
+                tb.pill.x,
+                sel.center_x() - pill_w / 2,
+                "toolbar should not be centred for {sel:?}"
+            );
+        }
+
+        // Hugging the right screen edge: clamped six pixels inside the screen.
+        let edge = IRect::new(700, 50, 320, 300);
+        let tb = layout_toolbar(&edge, sw, sh);
+        assert_eq!(tb.pill.x + tb.pill.w, sw - 6);
+        assert_eq!(tb.pill.x, sw - 6 - pill_w);
+
+        // Selection narrower than the toolbar: starts at the left margin.
+        let narrow = IRect::new(10, 10, 100, 100);
+        let tb = layout_toolbar(&narrow, sw, sh);
+        assert_eq!(tb.pill.x, 6);
+        assert!(tb.pill.x + tb.pill.w <= sw - 6);
     }
 
     #[test]

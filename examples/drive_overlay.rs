@@ -193,16 +193,19 @@ fn main() {
         drag(h, x0, y0, x1, y1);
         println!("selection ({x0},{y0})->({x1},{y1})");
 
-        let mut pill_x = (x0 + x1) / 2 - PILL_W / 2;
-        let mut pill_y = y1 + 12;
-        if pill_y + TB_H > 1080 {
-            pill_y = y0 - 12 - TB_H;
-        }
-        if pill_x + PILL_W > 1914 {
-            pill_x = 1914 - PILL_W;
+        // Toolbar is right-aligned with the selection, clamped to the screen.
+        let sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let mut pill_x = x1 - PILL_W;
+        if pill_x + PILL_W > sw - 6 {
+            pill_x = sw - 6 - PILL_W;
         }
         if pill_x < 6 {
             pill_x = 6;
+        }
+        let mut pill_y = y1 + 12;
+        if pill_y + TB_H > sh - 6 {
+            pill_y = y0 - 12 - TB_H;
         }
         if pill_y < 6 {
             pill_y = 6;
