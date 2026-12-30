@@ -37,6 +37,7 @@ const ANIM_TIMER_ID: usize = 1;
 const ANIM_TICK_MS: u32 = 16;
 const TOOLBAR_IN_MS: f32 = 190.0;
 const PANEL_IN_MS: f32 = 140.0;
+const STYLE_IN_MS: f32 = 150.0;
 const PILL_MS: f32 = 170.0;
 const HINT_IN_MS: f32 = 320.0;
 
@@ -142,10 +143,14 @@ struct Session {
     hint_appear: f32,
     anim_last: Instant,
     pill: Option<PillAnim>,
-    /// Persistent style bar under the toolbar (stroke widths + palette).
+    /// Persistent style bar under the toolbar (width dots + palette). Only
+    /// shown for tools that actually use them (see `render::style_spec`).
     style_bar: Option<StyleBar>,
     style_hover: Option<StyleHit>,
     style_hover_amt: Vec<f32>,
+    /// 0..=1 reveal progress of the style bar when switching to a tool that
+    /// needs it (switching between two style tools keeps it at 1).
+    style_appear: f32,
     /// Remembered property style per drawing tool (indexed like `Tool::ALL`).
     styles: [ShapeStyle; Tool::ALL.len()],
     /// Contextual property bar visibility / motion state.
@@ -266,6 +271,7 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         style_bar: None,
         style_hover: None,
         style_hover_amt: Vec::new(),
+        style_appear: 0.0,
         styles,
         prop_open: false,
         prop_appear: 0.0,
@@ -477,17 +483,21 @@ fn redraw(s: &mut Session) {
                 s.store.can_redo(),
                 &fx,
             );
-            let sb = render::layout_style_bar(&tb, s.sw, s.sh);
-            render::draw_style_bar(
-                &mut s.frame,
-                &sb,
-                s.stroke,
-                s.color_idx,
-                &s.style_hover_amt,
-                e_appear,
-                (1.0 - e_appear) * 8.0,
-            );
-            s.style_bar = Some(sb);
+            let spec = render::style_spec(s.tool);
+            let sb_opt = render::layout_style_bar(&tb, s.sw, s.sh, spec);
+            if let Some(sb) = &sb_opt {
+                let se = e_appear * theme::ease_out_cubic(s.style_appear);
+                render::draw_style_bar(
+                    &mut s.frame,
+                    sb,
+                    s.stroke,
+                    s.color_idx,
+                    &s.style_hover_amt,
+                    se,
+                    (1.0 - se) * 8.0,
+                );
+            }
+            s.style_bar = sb_opt;
 
             let prop_visible = s.prop_open && render::prop_spec(s.tool).is_some();
             if prop_visible {
@@ -757,9 +767,16 @@ fn tick_motion(s: &mut Session) -> bool {
             s.prop_appear = (s.prop_appear + dt / PANEL_IN_MS).min(1.0);
             changed = true;
         }
+        if s.style_appear < 1.0 && render::style_spec(s.tool).any() {
+            s.style_appear = (s.style_appear + dt / STYLE_IN_MS).min(1.0);
+            changed = true;
+        }
     }
     if !s.prop_open {
         s.prop_appear = 0.0;
+    }
+    if !render::style_spec(s.tool).any() {
+        s.style_appear = 0.0;
     }
 
     // Ease hover intensity per toolbar button.
@@ -1244,6 +1261,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
             s.pill = None;
             s.style_bar = None;
             s.style_hover = None;
+            s.style_appear = 0.0;
             s.press_btn = None;
             s.hover_amt.clear();
             s.style_hover_amt.clear();
@@ -1494,6 +1512,7 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
                 s.pill = None;
                 s.appear = 0.0;
                 s.style_hover = None;
+                s.style_appear = 0.0;
                 s.hover_amt.clear();
                 s.style_hover_amt.clear();
                 s.close_prop();
@@ -1537,6 +1556,14 @@ fn click_button(s: &mut Session, idx: usize) {
             let same = old_tool == t;
             s.tool = t;
             s.hover_btn = Some(idx);
+            if !same {
+                let had_style = render::style_spec(old_tool).any();
+                let has_style = render::style_spec(t).any();
+                if !had_style || !has_style {
+                    s.style_appear = 0.0;
+                }
+                s.style_hover = None;
+            }
             if same {
                 // Clicking the active tool again folds / unfolds its property bar.
                 if render::prop_spec(t).is_some() {

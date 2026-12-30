@@ -104,6 +104,18 @@ fn parse_quad(s: &str) -> (i32, i32, i32, i32) {
 struct Layout {
     pill_x: i32,
     pill_y: i32,
+    /// Currently selected tool index (0 = Select .. 10 = Eraser), tracked from
+    /// the commands so style-bar slots match what the bar actually shows.
+    tool: i32,
+}
+
+/// Mirrors `render::style_spec`: which style-bar sections a tool shows.
+fn style_has_widths(tool: i32) -> bool {
+    matches!(tool, 1..=6) // rect, ellipse, line, arrow, pen, highlight
+}
+
+fn style_has_colors(tool: i32) -> bool {
+    matches!(tool, 1..=6 | 8 | 9) // + text, number
 }
 
 impl Layout {
@@ -129,6 +141,9 @@ impl Layout {
     }
 
     fn width_slot(&self, i: i32) -> (i32, i32) {
+        if !style_has_widths(self.tool) {
+            println!("note: tool {} shows no width dots", self.tool);
+        }
         (
             self.pill_x + STYLE_PAD + i * STYLE_W_SLOT + STYLE_W_SLOT / 2,
             self.style_y(),
@@ -136,7 +151,16 @@ impl Layout {
     }
 
     fn color_slot(&self, i: i32) -> (i32, i32) {
-        let x0 = self.pill_x + STYLE_PAD + N_WIDTHS * STYLE_W_SLOT + STYLE_DIV_GAP * 2 + 1;
+        if !style_has_colors(self.tool) {
+            println!("note: tool {} shows no style bar", self.tool);
+        }
+        // Width dots and their divider only take space when the bar shows them.
+        let width_part = if style_has_widths(self.tool) {
+            N_WIDTHS * STYLE_W_SLOT + STYLE_DIV_GAP * 2 + 1
+        } else {
+            0
+        };
+        let x0 = self.pill_x + STYLE_PAD + width_part;
         (x0 + i * STYLE_C_SLOT + STYLE_C_SLOT / 2, self.style_y())
     }
 }
@@ -182,7 +206,11 @@ fn main() {
         if pill_y < 6 {
             pill_y = 6;
         }
-        let lay = Layout { pill_x, pill_y };
+        let mut lay = Layout {
+            pill_x,
+            pill_y,
+            tool: 0,
+        };
 
         for cmd in &cmds {
             let (name, arg) = match cmd.split_once(':') {
@@ -204,6 +232,7 @@ fn main() {
                     };
                     let (bx, by) = lay.slot(tool_idx);
                     click(h, bx, by);
+                    lay.tool = tool_idx;
                     let ax = x0 + 60;
                     let ay = y0 + 60;
                     drag(h, ax, ay, ax + 160, ay + 90);
@@ -213,6 +242,8 @@ fn main() {
                     let idx: i32 = arg.unwrap().parse().unwrap();
                     let (bx, by) = lay.slot(idx);
                     click(h, bx, by);
+                    lay.tool = idx;
+                    println!("tool {idx} chosen");
                 }
                 "color" => {
                     let idx: i32 = arg.unwrap().parse().unwrap();
@@ -248,6 +279,7 @@ fn main() {
                     let (x, y) = parse_pair(arg.unwrap());
                     let (bx, by) = lay.slot(9);
                     click(h, bx, by);
+                    lay.tool = 9;
                     click(h, x, y);
                     println!("number placed at ({x},{y})");
                 }
@@ -255,6 +287,7 @@ fn main() {
                     let (a, b, c, d) = parse_quad(arg.unwrap());
                     let (bx, by) = lay.slot(10);
                     click(h, bx, by);
+                    lay.tool = 10;
                     // small helper: drag in steps so every intermediate mouse move erases
                     drag(h, a, b, c, d);
                     println!("erased along ({a},{b})->({c},{d})");
@@ -262,6 +295,7 @@ fn main() {
                 "text" => {
                     let (bx, by) = lay.slot(8);
                     click(h, bx, by);
+                    lay.tool = 8;
                     click(h, x0 + 150, y1 - 80);
                     sleep(Duration::from_millis(200));
                     let edit_cls = wide("EDIT");
@@ -286,6 +320,7 @@ fn main() {
                     let (dx, dy) = parse_pair(arg.unwrap());
                     let (bx, by) = lay.slot(0);
                     click(h, bx, by);
+                    lay.tool = 0;
                     let cx = (x0 + x1) / 2;
                     let cy = (y0 + y1) / 2;
                     drag(h, cx, cy, cx + dx, cy + dy);
@@ -295,6 +330,7 @@ fn main() {
                     let (dx, dy) = parse_pair(arg.unwrap());
                     let (bx, by) = lay.slot(0);
                     click(h, bx, by);
+                    lay.tool = 0;
                     drag(h, x1, y1, x1 + dx, y1 + dy);
                     println!("selection resized SE by ({dx},{dy})");
                 }

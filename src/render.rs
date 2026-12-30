@@ -1233,16 +1233,62 @@ pub fn hit_toolbar(tb: &Toolbar, px: i32, py: i32) -> Option<usize> {
     tb.buttons.iter().position(|b| b.rect.contains(px, py))
 }
 
+/// Which sections of the persistent style bar a tool actually uses. Tools
+/// that use neither (Select / Mosaic / Eraser) hide the bar completely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StyleSpec {
+    pub widths: bool,
+    pub colors: bool,
+}
+
+impl StyleSpec {
+    pub const NONE: StyleSpec = StyleSpec {
+        widths: false,
+        colors: false,
+    };
+
+    pub fn any(self) -> bool {
+        self.widths || self.colors
+    }
+}
+
+/// Style-bar sections for `tool`: stroke-width dots and colour swatches.
+/// Mosaic picks its block size in the property bar and needs neither; text
+/// and number only pick a colour (their size lives in the property bar).
+pub fn style_spec(tool: Tool) -> StyleSpec {
+    match tool {
+        Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow | Tool::Pen | Tool::Highlight => {
+            StyleSpec {
+                widths: true,
+                colors: true,
+            }
+        }
+        Tool::Text | Tool::Number => StyleSpec {
+            widths: false,
+            colors: true,
+        },
+        Tool::Select | Tool::Mosaic | Tool::Eraser => StyleSpec::NONE,
+    }
+}
+
 /// Style bar sits right under the toolbar (left-aligned with it), flipping
-/// above the toolbar when the bottom of the screen is too tight.
-pub fn layout_style_bar(tb: &Toolbar, screen_w: i32, screen_h: i32) -> StyleBar {
-    let widths_n = STROKE_WIDTHS.len() as i32;
-    let colors_n = crate::model::PALETTE.len() as i32;
-    let w = STYLE_PAD * 2
-        + widths_n * STYLE_W_SLOT
-        + STYLE_DIV_GAP * 2
-        + 1
-        + colors_n * STYLE_C_SLOT;
+/// above the toolbar when the bottom of the screen is too tight. Returns
+/// `None` when the tool needs neither widths nor colours.
+pub fn layout_style_bar(
+    tb: &Toolbar,
+    screen_w: i32,
+    screen_h: i32,
+    spec: StyleSpec,
+) -> Option<StyleBar> {
+    if !spec.any() {
+        return None;
+    }
+    let widths_n = if spec.widths { STROKE_WIDTHS.len() as i32 } else { 0 };
+    let colors_n = if spec.colors { crate::model::PALETTE.len() as i32 } else { 0 };
+    let mut w = STYLE_PAD * 2 + widths_n * STYLE_W_SLOT + colors_n * STYLE_C_SLOT;
+    if spec.widths && spec.colors {
+        w += STYLE_DIV_GAP * 2 + 1;
+    }
     let mut y = tb.pill.bottom() + 8;
     if y + STYLE_H > screen_h - 6 {
         y = tb.pill.y - 8 - STYLE_H;
@@ -1266,18 +1312,21 @@ pub fn layout_style_bar(tb: &Toolbar, screen_w: i32, screen_h: i32) -> StyleBar 
         widths.push(IRect::new(cx, sy, STYLE_W_SLOT, 32));
         cx += STYLE_W_SLOT;
     }
-    let divider_x = cx as f32 + STYLE_DIV_GAP as f32 + 0.5;
-    cx += STYLE_DIV_GAP * 2 + 1;
+    let mut divider_x = 0.0;
+    if spec.widths && spec.colors {
+        divider_x = cx as f32 + STYLE_DIV_GAP as f32 + 0.5;
+        cx += STYLE_DIV_GAP * 2 + 1;
+    }
     for _ in 0..colors_n {
         colors.push(IRect::new(cx, sy, STYLE_C_SLOT, 32));
         cx += STYLE_C_SLOT;
     }
-    StyleBar {
+    Some(StyleBar {
         bar,
         widths,
         colors,
         divider_x,
-    }
+    })
 }
 
 pub fn hit_style_bar(sb: &StyleBar, px: i32, py: i32) -> Option<StyleHit> {
@@ -1428,9 +1477,9 @@ pub fn layout_prop_bar(
     let (y, tip_down, tip_y) = if above_y >= 6 {
         (above_y, true, (above_y + PROP_H) as f32 + 5.0)
     } else {
-        // Skip past the persistent style bar that sits under the toolbar.
-        let below =
-            (tb.pill.bottom() + 8 + STYLE_H + 6).min((screen_h - 6 - PROP_H).max(6));
+        // Skip past the persistent style bar when this tool shows one.
+        let style_drop = if style_spec(tool).any() { 8 + STYLE_H } else { 0 };
+        let below = (tb.pill.bottom() + style_drop + 6).min((screen_h - 6 - PROP_H).max(6));
         (below, false, below as f32 - 5.0)
     };
     let mut x = anchor_x - w / 2;
@@ -1641,15 +1690,17 @@ pub fn draw_style_bar(
         theme::RADIUS_PANEL,
         a,
     );
-    fill_round_rect(
-        pix,
-        sb.divider_x - 0.5,
-        p.y as f32 + (p.h as f32 - 18.0) / 2.0 + dy,
-        1.0,
-        18.0,
-        0.5,
-        theme::with_alpha(theme::DIVIDER, a),
-    );
+    if !sb.widths.is_empty() && !sb.colors.is_empty() {
+        fill_round_rect(
+            pix,
+            sb.divider_x - 0.5,
+            p.y as f32 + (p.h as f32 - 18.0) / 2.0 + dy,
+            1.0,
+            18.0,
+            0.5,
+            theme::with_alpha(theme::DIVIDER, a),
+        );
+    }
     let hot_at = |i: usize| hover_amt.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
 
     // Stroke width dots: growing size, selected one tinted with the accent.
@@ -1689,7 +1740,9 @@ pub fn draw_style_bar(
     }
 
     // Colour swatches: rounded squares; the current colour sits in a tile.
-    let base_idx = sb.widths.len();
+    // Hover slots are indexed globally (width dots first), so the base stays
+    // at the full width-slot count even when the dots are hidden.
+    let base_idx = STROKE_WIDTHS.len();
     for (i, r) in sb.colors.iter().enumerate() {
         let cx = r.x as f32 + r.w as f32 / 2.0;
         let cy = r.y as f32 + r.h as f32 / 2.0 + dy;
@@ -2410,8 +2463,8 @@ mod tests {
             lift: 0.0,
         };
         draw_toolbar(&mut frame, &tb, Tool::Rect, true, false, &fx);
-        let sb = layout_style_bar(&tb, sw, sh);
-        let mut shover = vec![0.0_f32; sb.widths.len() + sb.colors.len()];
+        let sb = layout_style_bar(&tb, sw, sh, style_spec(Tool::Rect)).expect("style bar");
+        let mut shover = vec![0.0_f32; STROKE_WIDTHS.len() + PALETTE.len()];
         shover[5] = 1.0;
         draw_style_bar(&mut frame, &sb, 4.0, 5, &shover, 1.0, 0.0);
         frame.save_png(dir.join("render_overlay_demo.png")).expect("save overlay demo");
@@ -2471,7 +2524,7 @@ mod tests {
         assert!(sb.bar.y >= tb.pill.bottom() + 4, "style bar sits under the toolbar");
         // With no room below, the style bar flips above the toolbar.
         let tb_low = layout_toolbar(&IRect::new(300, sh - 280, 300, 200), sw, sh);
-        let sb_low = layout_style_bar(&tb_low, sw, sh);
+        let sb_low = layout_style_bar(&tb_low, sw, sh, style_spec(Tool::Rect)).expect("style bar");
         assert!(sb_low.bar.bottom() <= tb_low.pill.y, "style bar flips above");
 
         // Toolbar and style bar stay on screen for a selection near every corner.
@@ -2485,7 +2538,7 @@ mod tests {
             assert!(t.pill.x >= 6, "pill x {} for {:?}", t.pill.x, s);
             assert!(t.pill.y >= 6 && t.pill.y + t.pill.h <= sh - 6, "pill y {} for {:?}", t.pill.y, s);
             assert!(t.pill.x + t.pill.w <= sw - 6, "pill right for {:?}", t.pill.w);
-            let b = layout_style_bar(&t, sw, sh);
+            let b = layout_style_bar(&t, sw, sh, style_spec(Tool::Rect)).expect("style bar");
             assert!(b.bar.x >= 6 && b.bar.x + b.bar.w <= sw - 6, "style x for {:?}", s);
             assert!(b.bar.y >= 6 && b.bar.y + b.bar.h <= sh - 6, "style y for {:?}", s);
         }
@@ -2562,8 +2615,78 @@ mod tests {
         assert!(!pb.tip_down);
         assert!(pb.bar.y >= tb_top.pill.bottom() + 6);
         // Flipped below, the property bar also clears the persistent style bar.
-        let sb_top = layout_style_bar(&tb_top, sw, sh);
+        let sb_top = layout_style_bar(&tb_top, sw, sh, style_spec(Tool::Rect)).expect("style bar");
         assert!(pb.bar.y >= sb_top.bar.bottom() + 4, "prop bar clears the style bar");
+    }
+
+    #[test]
+    fn style_bar_follows_tool_needs() {
+        let (sw, sh) = (1024, 600);
+        let sel = IRect::new(60, 50, 760, 420);
+        let tb = layout_toolbar(&sel, sw, sh);
+        let both = StyleSpec {
+            widths: true,
+            colors: true,
+        };
+        let colors_only = StyleSpec {
+            widths: false,
+            colors: true,
+        };
+
+        for t in [
+            Tool::Rect,
+            Tool::Ellipse,
+            Tool::Line,
+            Tool::Arrow,
+            Tool::Pen,
+            Tool::Highlight,
+        ] {
+            assert_eq!(style_spec(t), both, "{t:?} needs widths and colours");
+        }
+        for t in [Tool::Text, Tool::Number] {
+            assert_eq!(style_spec(t), colors_only, "{t:?} only picks a colour");
+        }
+        for t in [Tool::Select, Tool::Mosaic, Tool::Eraser] {
+            assert!(!style_spec(t).any(), "{t:?} should hide the style bar");
+            assert!(layout_style_bar(&tb, sw, sh, style_spec(t)).is_none(), "{t:?}");
+        }
+
+        let full = layout_style_bar(&tb, sw, sh, style_spec(Tool::Rect)).unwrap();
+        assert_eq!(full.widths.len(), STROKE_WIDTHS.len());
+        assert_eq!(full.colors.len(), PALETTE.len());
+        assert!(full.divider_x > full.widths.last().unwrap().x as f32);
+        assert!(full.divider_x < full.colors[0].x as f32);
+
+        // Colour-only bar: no width dots, no divider, colours slide left and
+        // the bar is narrower than the full one.
+        let cols = layout_style_bar(&tb, sw, sh, style_spec(Tool::Text)).unwrap();
+        assert!(cols.widths.is_empty());
+        assert_eq!(cols.colors.len(), PALETTE.len());
+        assert_eq!(cols.colors[0].x, cols.bar.x + STYLE_PAD);
+        assert!(cols.bar.w < full.bar.w, "colour-only bar is narrower");
+        assert_eq!(cols.divider_x, 0.0);
+        assert_eq!(
+            hit_style_bar(&cols, cols.colors[2].x + 2, cols.colors[2].y + 2),
+            Some(StyleHit::Color(2))
+        );
+        assert_eq!(
+            hit_style_bar(&cols, cols.bar.x + 4, cols.bar.y + 4),
+            None,
+            "no width dots left of the colours"
+        );
+
+        // Flipped below the toolbar: the property bar drops straight under the
+        // toolbar when the style bar is hidden, and clears it otherwise.
+        let tb_top = layout_toolbar(&IRect::new(300, 100, 300, 480), sw, sh);
+        let style = ShapeStyle::default();
+        let pb_mosaic =
+            layout_prop_bar(&tb_top, Tool::Mosaic, &style, sw, sh, tb_top.pill.x + 40).unwrap();
+        assert!(!pb_mosaic.tip_down, "mosaic prop bar flips below");
+        assert_eq!(pb_mosaic.bar.y, tb_top.pill.bottom() + 6);
+        let pb_rect =
+            layout_prop_bar(&tb_top, Tool::Rect, &style, sw, sh, tb_top.pill.x + 40).unwrap();
+        let sb_rect = layout_style_bar(&tb_top, sw, sh, style_spec(Tool::Rect)).unwrap();
+        assert!(pb_rect.bar.y >= sb_rect.bar.bottom() + 4);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "snowshot"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "SnowShot — a lightweight native Windows screenshot & screen-recording tool written in Rust (single exe, no WebView, no GUI framework)"
 license = "MIT"
