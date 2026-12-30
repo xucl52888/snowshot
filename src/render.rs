@@ -2103,23 +2103,59 @@ fn draw_icon(pix: &mut Pixmap, action: BtnAction, cx: f32, cy: f32, fg: [u8; 4],
             }
         }
         BtnAction::Pin => {
-            // outlined thumbtack silhouette with needle
-            let pts = [
-                (cx - 6.0, cy - 7.2),
-                (cx + 6.0, cy - 7.2),
-                (cx + 6.0, cy - 4.4),
-                (cx + 3.4, cy - 4.4),
-                (cx + 2.2, cy - 0.8),
-                (cx + 1.0, cy - 0.8),
-                (cx + 0.7, cy + 1.2),
-                (cx, cy + 7.0),
-                (cx - 0.7, cy + 1.2),
-                (cx - 1.0, cy - 0.8),
-                (cx - 2.2, cy - 0.8),
-                (cx - 3.4, cy - 4.4),
-                (cx - 6.0, cy - 4.4),
-            ];
-            stroke_poly(pix, &pts, true, 1.5, fg);
+            // Classic upright thumbtack: domed head, narrow neck, wide flange,
+            // needle pointing straight down. Reads as a pushpin at toolbar size
+            // (the old funnel-like silhouette was easily mistaken for a filter).
+            let k = 0.93_f32;
+            let pt = |x: f32, y: f32| -> (f32, f32) { (cx + x * k, cy + y * k) };
+            let mv = |pb: &mut PathBuilder, x: f32, y: f32| {
+                let (a, b) = pt(x, y);
+                pb.move_to(a, b);
+            };
+            let ln = |pb: &mut PathBuilder, x: f32, y: f32| {
+                let (a, b) = pt(x, y);
+                pb.line_to(a, b);
+            };
+            let qd = |pb: &mut PathBuilder, x1: f32, y1: f32, x: f32, y: f32| {
+                let (a1, b1) = pt(x1, y1);
+                let (a, b) = pt(x, y);
+                pb.quad_to(a1, b1, a, b);
+            };
+            let cb = |pb: &mut PathBuilder, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32| {
+                let (a1, b1) = pt(x1, y1);
+                let (a2, b2) = pt(x2, y2);
+                let (a, b) = pt(x, y);
+                pb.cubic_to(a1, b1, a2, b2, a, b);
+            };
+
+            let mut pb = PathBuilder::new();
+            // Rounded head (pill): straight top, semicircular ends.
+            mv(&mut pb, -3.2, -8.2);
+            ln(&mut pb, 3.2, -8.2);
+            qd(&mut pb, 5.6, -8.2, 5.6, -5.8);
+            qd(&mut pb, 5.6, -3.4, 3.2, -3.4);
+            // Narrow neck down to the flare.
+            ln(&mut pb, 3.2, 0.1);
+            cb(&mut pb, 3.2, 1.5, 4.3, 2.1, 6.0, 2.1);
+            // Wide flange with rounded ends.
+            ln(&mut pb, 6.4, 2.1);
+            qd(&mut pb, 7.4, 2.1, 7.4, 3.15);
+            qd(&mut pb, 7.4, 4.2, 6.4, 4.2);
+            ln(&mut pb, -6.4, 4.2);
+            qd(&mut pb, -7.4, 4.2, -7.4, 3.15);
+            qd(&mut pb, -7.4, 2.1, -6.4, 2.1);
+            ln(&mut pb, -6.0, 2.1);
+            // Mirror flare + neck up to the left side of the head.
+            cb(&mut pb, -4.3, 2.1, -3.2, 1.5, -3.2, 0.1);
+            ln(&mut pb, -3.2, -3.4);
+            qd(&mut pb, -5.6, -3.4, -5.6, -5.8);
+            qd(&mut pb, -5.6, -8.2, -3.2, -8.2);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                stroke_round_poly(pix, &path, 1.6, fg);
+            }
+            // Needle from the flange down to the tip.
+            stroke_poly(pix, &[pt(0.0, 4.2), pt(0.0, 9.8)], false, 1.7, fg);
         }
         BtnAction::Undo => draw_history_icon(pix, cx, cy, fg, false),
         BtnAction::Redo => draw_history_icon(pix, cx, cy, fg, true),
@@ -2687,6 +2723,46 @@ mod tests {
             layout_prop_bar(&tb_top, Tool::Rect, &style, sw, sh, tb_top.pill.x + 40).unwrap();
         let sb_rect = layout_style_bar(&tb_top, sw, sh, style_spec(Tool::Rect)).unwrap();
         assert!(pb_rect.bar.y >= sb_rect.bar.bottom() + 4);
+    }
+
+    #[test]
+    fn pin_icon_is_a_thumbtack() {
+        // Draw the pin glyph on a dark tile and check its silhouette: a wide
+        // flange row, a narrower domed head, a slim neck between them and a
+        // thin needle below the flange.
+        let mut pix = Pixmap::new(48, 48).unwrap();
+        pix.fill(tiny_skia::Color::from_rgba8(20, 20, 22, 255));
+        draw_icon(&mut pix, BtnAction::Pin, 24.0, 24.0, [235, 236, 240, 255], 0.0);
+        let ink_span = |py: i32| -> usize {
+            let mut lo = i32::MAX;
+            let mut hi = i32::MIN;
+            for x in 0..48 {
+                let i = ((py * 48 + x) * 4) as usize;
+                if pix.data()[i] > 90 {
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+            }
+            if hi < lo {
+                0
+            } else {
+                (hi - lo + 1) as usize
+            }
+        };
+        // Local design rows scaled by k = 0.93 around (24, 24).
+        let row = |y: f32| (24.0 + y * 0.93).round() as i32;
+        let head = ink_span(row(-5.8)); // dome cheeks
+        let neck = ink_span(row(-1.2)); // narrow neck
+        let flange = ink_span(row(3.15)); // wide flange ends
+        let needle = ink_span(row(7.4)); // thin needle
+        assert!(
+            flange >= head + 2,
+            "flange {flange} should be wider than head {head}"
+        );
+        assert!(head >= neck + 2, "head {head} should be wider than neck {neck}");
+        assert!(neck >= 4, "neck {neck} too thin");
+        assert!((1..=4).contains(&needle), "needle span {needle}");
+        assert_eq!(ink_span(row(12.0)), 0, "nothing below the needle tip");
     }
 
     #[test]
