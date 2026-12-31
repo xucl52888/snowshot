@@ -178,6 +178,7 @@ impl Layout {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut sel = (300, 300, 900, 700);
+    let mut skip_drag = false;
     let mut cmds: Vec<String> = Vec::new();
     let mut k = 0;
     while k < args.len() {
@@ -185,6 +186,11 @@ fn main() {
             let (a, b, c, d) = parse_quad(&args[k + 1]);
             sel = (a, b, c, d);
             k += 2;
+        } else if args[k] == "--nodrag" {
+            // Keep the overlay in Stage::Select (no initial selection drag), for
+            // testing the window pre-selection highlight / click-to-pick.
+            skip_drag = true;
+            k += 1;
         } else {
             cmds.push(args[k].clone());
             k += 1;
@@ -199,8 +205,12 @@ fn main() {
             std::process::exit(1);
         }
         let (x0, y0, x1, y1) = sel;
-        drag(h, x0, y0, x1, y1);
-        println!("selection ({x0},{y0})->({x1},{y1})");
+        if skip_drag {
+            println!("nodrag: staying in select stage");
+        } else {
+            drag(h, x0, y0, x1, y1);
+            println!("selection ({x0},{y0})->({x1},{y1})");
+        }
 
         // Toolbar is right-aligned with the selection, clamped to the screen.
         // Geometry scales by the overlay UI scale (`SNOWSHOT_UI_SCALE`).

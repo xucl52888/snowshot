@@ -149,6 +149,14 @@ struct Session {
     present: Vec<u8>,
     stage: Stage,
     sel: Option<IRect>,
+    /// Window highlighted under the cursor while picking the first selection
+    /// (Stage::Select before any mouse press), in overlay-client pixels.
+    hover_rect: Option<IRect>,
+    /// Window under the cursor at the latest mouse-down in Stage::Select. A
+    /// click without a real drag selects it whole; dragging clears it.
+    press_window: Option<IRect>,
+    /// Hover preview of the last rendered frame (stage key / full-present).
+    prev_hover: Option<IRect>,
     tool: Tool,
     color_idx: usize,
     stroke: f32,
@@ -264,6 +272,16 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
     }
     let ui_scale = detect_ui_scale(hwnd);
     render::set_ui_scale(ui_scale);
+    // Highlight the window already under the cursor when the overlay opens;
+    // the user does not have to move the mouse first.
+    let hover0 = unsafe {
+        let mut pt: POINT = zeroed();
+        if GetCursorPos(&mut pt) != 0 {
+            crate::window_pick::window_at(pt.x, pt.y, ox, oy, sw, sh)
+        } else {
+            None
+        }
+    };
 
     let mut styles = [ShapeStyle::default(); Tool::ALL.len()];
     styles[Tool::Text.index()].text_size =
@@ -280,6 +298,9 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         present: Vec::new(),
         stage: Stage::Select,
         sel: None,
+        hover_rect: hover0,
+        press_window: None,
+        prev_hover: None,
         tool: Tool::Select,
         color_idx: DEFAULT_COLOR_INDEX,
         stroke: DEFAULT_STROKE_WIDTH,
@@ -421,6 +442,38 @@ impl Session {
         self.styles[i]
     }
 
+    /// Finish making a selection: switch to the Adjust stage (toolbar mode)
+    /// or hand the rectangle straight to the pending auto action (scroll /
+    /// record started from the tray or CLI).
+    fn begin_adjust(&mut self, r: IRect) {
+        self.sel = Some(r);
+        if self.auto_action != AutoAction::None {
+            let act = std::mem::replace(&mut self.auto_action, AutoAction::None);
+            self.action = match act {
+                AutoAction::Scroll => CloseAction::Scroll(r),
+                AutoAction::Record(gif) => CloseAction::Record(r, gif),
+                AutoAction::None => CloseAction::None,
+            };
+            self.want_close = true;
+            return;
+        }
+        self.stage = Stage::Adjust;
+        self.store.clear();
+        self.current = None;
+        self.live_shapes = None;
+        self.tool = Tool::Select;
+        self.hover_btn = None;
+        self.press_btn = None;
+        self.pill = None;
+        self.appear = 0.0;
+        self.style_hover = None;
+        self.style_appear = 0.0;
+        self.hover_amt.clear();
+        self.style_hover_amt.clear();
+        self.close_prop();
+        self.anim_last = Instant::now();
+    }
+
     /// Hide the property bubble immediately and reset its motion state.
     fn close_prop(&mut self) {
         self.prop_open = false;
@@ -491,6 +544,22 @@ fn stage_key(s: &Session, show_handles: bool) -> u64 {
         None => 0u8.hash(&mut h),
     }
     show_handles.hash(&mut h);
+    // The hover preview is part of the stage artwork in Stage::Select.
+    let hover = if s.stage == Stage::Select && s.drag.is_none() && s.edit.is_none() {
+        s.hover_rect
+    } else {
+        None
+    };
+    match hover {
+        Some(r) => {
+            2u8.hash(&mut h);
+            r.x.hash(&mut h);
+            r.y.hash(&mut h);
+            r.w.hash(&mut h);
+            r.h.hash(&mut h);
+        }
+        None => 0u8.hash(&mut h),
+    }
     render::hash_shapes(&mut h, effective_shapes(s), s.current.as_ref());
     h.finish()
 }
@@ -503,6 +572,11 @@ fn redraw(s: &mut Session) {
         s.anim_timer_on = true;
     }
     let show_handles = s.stage == Stage::Adjust && s.drag.is_none();
+    let preview_hover = if s.stage == Stage::Select && s.drag.is_none() && s.edit.is_none() {
+        s.hover_rect
+    } else {
+        None
+    };
     let key = stage_key(s, show_handles);
     let stage_changed = s.full_present || s.stage_key != Some(key);
     let k = s.ui_scale;
@@ -524,6 +598,9 @@ fn redraw(s: &mut Session) {
         }
         if let Some(sel) = s.sel {
             render::draw_selection_chrome(&mut s.frame, &sel, show_handles);
+        } else if let Some(h) = preview_hover {
+            // Window pre-selection preview: frame + size chip, no handles.
+            render::draw_selection_chrome(&mut s.frame, &h, false);
         }
         // Keep a clean stage snapshot so UI-only frames can restore just the
         // rectangles that the previous toolbar/panel/hint painted over.
@@ -660,7 +737,10 @@ fn redraw(s: &mut Session) {
     let cur_shape_bounds = render::shapes_bounds(effective_shapes(s), s.current.as_ref());
 
     let sel_presence_changed = s.prev_sel.is_some() != s.sel.is_some();
-    let force_full = s.full_present || sel_presence_changed;
+    // The dim mask flips everywhere outside the highlighted window, so a hover
+    // change always repaints the whole screen.
+    let hover_changed = s.prev_hover != preview_hover;
+    let force_full = s.full_present || sel_presence_changed || hover_changed;
 
     let (sw_, sh_) = (s.sw, s.sh);
     let mut dirty: Option<IRect> = None;
@@ -699,6 +779,7 @@ fn redraw(s: &mut Session) {
     }
 
     s.prev_sel = s.sel;
+    s.prev_hover = preview_hover;
     s.prev_tb = cur_tb;
     s.prev_style = cur_style;
     s.prev_prop = cur_prop;
@@ -725,7 +806,7 @@ fn draw_hint(s: &mut Session) -> Option<IRect> {
     }
     // Logical 96-DPI metrics scaled to physical pixels by the session UI scale.
     let k = s.ui_scale;
-    let label_m = text::rasterize_cached_weight("拖动框选区域", 13.0 * k, 400)?;
+    let label_m = text::rasterize_cached_weight("拖动框选区域，或点击窗口直接选中", 13.0 * k, 400)?;
     let enter_m = text::rasterize_cached_weight("Enter", 12.0 * k, 600)?;
     let esc_m = text::rasterize_cached_weight("Esc", 12.0 * k, 600)?;
     let done_m = text::rasterize_cached_weight("完成", 13.0 * k, 400)?;
@@ -1365,6 +1446,10 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
     match s.stage {
         Stage::Select => {
             let (px, py) = clamp_pt(x, y, s.sw, s.sh);
+            // Clicking a highlighted window selects it whole (decided on button
+            // up); dragging past a small threshold turns into a free selection.
+            s.press_window = s.hover_rect;
+            s.hover_rect = None;
             s.sel = Some(IRect::new(px, py, 0, 0));
             s.drag = Some(Drag::NewSel { start: (px, py) });
             s.hover_btn = None;
@@ -1504,6 +1589,17 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
         return;
     }
 
+    // Window pre-selection: highlight the window under the cursor while no
+    // drag is in progress.
+    if s.stage == Stage::Select && s.drag.is_none() && s.edit.is_none() {
+        let hover = crate::window_pick::window_at(x + s.ox, y + s.oy, s.ox, s.oy, s.sw, s.sh);
+        if hover != s.hover_rect {
+            s.hover_rect = hover;
+            redraw(s);
+        }
+        return;
+    }
+
     let Some(drag) = s.drag.take() else {
         return;
     };
@@ -1511,6 +1607,11 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
         Drag::NewSel { start } => {
             let (px, py) = clamp_pt(x, y, s.sw, s.sh);
             s.sel = Some(IRect::from_points(start.0, start.1, px, py));
+            // Moving beyond a small tolerance means free drag-selection.
+            let move_tol = (4.0 * s.ui_scale).round() as i32;
+            if (px - start.0).abs() > move_tol || (py - start.1).abs() > move_tol {
+                s.press_window = None;
+            }
             s.drag = Some(Drag::NewSel { start });
             redraw(s);
         }
@@ -1601,39 +1702,20 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
     let (px, py) = clamp_pt(x, y, s.sw, s.sh);
     match drag {
         Drag::NewSel { start } => {
-            let r = IRect::from_points(start.0, start.1, px, py);
-            if r.w >= 6 && r.h >= 6 {
-                s.sel = Some(r);
-                if s.auto_action != AutoAction::None {
-                    // Scroll capture / recording auto-start: hand the selection over.
-                    let act = std::mem::replace(&mut s.auto_action, AutoAction::None);
-                    s.action = match act {
-                        AutoAction::Scroll => CloseAction::Scroll(r),
-                        AutoAction::Record(gif) => CloseAction::Record(r, gif),
-                        AutoAction::None => CloseAction::None,
-                    };
-                    s.want_close = true;
-                    return;
-                }
-                s.stage = Stage::Adjust;
-                s.store.clear();
-                s.current = None;
-                s.live_shapes = None;
-                s.tool = Tool::Select;
-                s.hover_btn = None;
-                s.press_btn = None;
-                s.pill = None;
-                s.appear = 0.0;
-                s.style_hover = None;
-                s.style_appear = 0.0;
-                s.hover_amt.clear();
-                s.style_hover_amt.clear();
-                s.close_prop();
-                s.anim_last = Instant::now();
+            if let Some(win) = s.press_window.take() {
+                // Click on a highlighted window: select the whole window.
+                s.begin_adjust(win);
             } else {
-                s.sel = None;
-                s.stage = Stage::Select;
-                s.toolbar = None;
+                let r = IRect::from_points(start.0, start.1, px, py);
+                if r.w >= 6 && r.h >= 6 {
+                    s.begin_adjust(r);
+                } else {
+                    s.sel = None;
+                    s.stage = Stage::Select;
+                    s.toolbar = None;
+                    s.hover_rect =
+                        crate::window_pick::window_at(px + s.ox, py + s.oy, s.ox, s.oy, s.sw, s.sh);
+                }
             }
             redraw(s);
         }

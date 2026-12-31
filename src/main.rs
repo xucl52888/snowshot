@@ -37,6 +37,7 @@ mod render;
 mod scroll;
 mod text;
 mod theme;
+mod window_pick;
 
 use std::cell::Cell;
 use std::fs::OpenOptions;
