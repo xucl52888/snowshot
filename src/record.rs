@@ -855,6 +855,8 @@ struct RecordSession {
     ui_last: Instant,
     frame: Pixmap,
     present: Vec<u8>,
+    /// UI scale of the control bar (physical pixels per 96-DPI logical pixel).
+    scale: f32,
     btn_pause: IRect,
     btn_finish: IRect,
     btn_cancel: IRect,
@@ -876,6 +878,17 @@ fn cursor_pos(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+impl RecordSession {
+    /// Physical mouse coordinates -> logical bar coordinates.
+    fn logical_pt(&self, x: i32, y: i32) -> (i32, i32) {
+        if (self.scale - 1.0).abs() < 0.001 {
+            (x, y)
+        } else {
+            ((x as f32 / self.scale).round() as i32, (y as f32 / self.scale).round() as i32)
+        }
+    }
+}
+
 fn active_ms(s: &RecordSession) -> u64 {
     let now_pause = s.pause_since.map(|t| t.elapsed()).unwrap_or_default();
     s.start
@@ -886,6 +899,13 @@ fn active_ms(s: &RecordSession) -> u64 {
 }
 
 fn redraw_bar(s: &mut RecordSession) {
+    // Everything below draws in 96-DPI logical coordinates; the draw guard maps
+    // them onto the scaled frame (BAR_W x BAR_H logical, scaled physical).
+    render::with_draw_scale(s.scale, || redraw_bar_scaled(s));
+    crate::overlay::present_pixmap(s.bar, &s.frame, &mut s.present);
+}
+
+fn redraw_bar_scaled(s: &mut RecordSession) {
     let (bw, bh) = (BAR_W as f32, BAR_H as f32);
     // Flat SnowAir-style bar: solid dark fill + hairline border, no shadow.
     render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, theme::SURFACE);
@@ -1072,7 +1092,6 @@ fn redraw_bar(s: &mut RecordSession) {
         }
     }
 
-    crate::overlay::present_pixmap(s.bar, &s.frame, &mut s.present);
 }
 
 /// Ease hover intensities towards the hovered button. Returns true on change.
@@ -1379,6 +1398,7 @@ unsafe extern "system" fn bar_wndproc(
             }
             WM_MOUSEMOVE => {
                 let (x, y) = cursor_pos(lparam);
+                let (x, y) = s.logical_pt(x, y);
                 let hover = if s.btn_pause.contains(x, y) {
                     Some(0)
                 } else if s.btn_finish.contains(x, y) {
@@ -1395,6 +1415,7 @@ unsafe extern "system" fn bar_wndproc(
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = cursor_pos(lparam);
+                let (x, y) = s.logical_pt(x, y);
                 if s.btn_pause.contains(x, y) {
                     toggle_pause(s);
                 } else if s.btn_finish.contains(x, y) {
@@ -1473,23 +1494,28 @@ pub fn start(region: IRect, force_format: Option<RecordFormat>) {
 
     register_classes();
     let (btn_pause, btn_finish, btn_cancel) = bar_buttons();
+    // Control bar follows the display DPI like the overlay toolbar.
+    let scale = crate::render::default_ui_scale();
+    let sc = |v: i32| (v as f32 * scale).round() as i32;
+    let (bar_w, bar_h) = (sc(BAR_W).max(1), sc(BAR_H).max(1));
+    let edge = sc(EDGE).max(2);
 
     // Place the bar outside the recorded region whenever possible.
     let scr = capture::virtual_screen();
-    let mut bx = region.x + (region.w - BAR_W) / 2;
+    let mut bx = region.x + (region.w - bar_w) / 2;
     let by;
-    if region.bottom() + 12 + BAR_H <= scr.y + scr.h {
-        by = region.bottom() + 12;
-    } else if region.y - 12 - BAR_H >= scr.y {
-        by = region.y - 12 - BAR_H;
+    if region.bottom() + sc(12) + bar_h <= scr.y + scr.h {
+        by = region.bottom() + sc(12);
+    } else if region.y - sc(12) - bar_h >= scr.y {
+        by = region.y - sc(12) - bar_h;
     } else {
-        by = (region.y + 10).clamp(scr.y, (scr.y + scr.h - BAR_H).max(scr.y));
-        bx = (region.x + 10).clamp(scr.x, (scr.x + scr.w - BAR_W).max(scr.x));
+        by = (region.y + sc(10)).clamp(scr.y, (scr.y + scr.h - bar_h).max(scr.y));
+        bx = (region.x + sc(10)).clamp(scr.x, (scr.x + scr.w - bar_w).max(scr.x));
     }
-    bx = bx.clamp(scr.x, (scr.x + scr.w - BAR_W).max(scr.x));
-    let by = by.clamp(scr.y, (scr.y + scr.h - BAR_H).max(scr.y));
+    bx = bx.clamp(scr.x, (scr.x + scr.w - bar_w).max(scr.x));
+    let by = by.clamp(scr.y, (scr.y + scr.h - bar_h).max(scr.y));
 
-    let Some(frame) = Pixmap::new(BAR_W as u32, BAR_H as u32) else {
+    let Some(frame) = Pixmap::new(bar_w as u32, bar_h as u32) else {
         crate::cli_finished(crate::cli::EXIT_FAILED);
         return;
     };
@@ -1518,10 +1544,10 @@ pub fn start(region: IRect, force_format: Option<RecordFormat>) {
     unsafe {
         let hinstance = GetModuleHandleW(null_mut());
         let rects = [
-            IRect::new(region.x - EDGE, region.y - EDGE, region.w + EDGE * 2, EDGE),
-            IRect::new(region.x - EDGE, region.bottom(), region.w + EDGE * 2, EDGE),
-            IRect::new(region.x - EDGE, region.y, EDGE, region.h),
-            IRect::new(region.right(), region.y, EDGE, region.h),
+            IRect::new(region.x - edge, region.y - edge, region.w + edge * 2, edge),
+            IRect::new(region.x - edge, region.bottom(), region.w + edge * 2, edge),
+            IRect::new(region.x - edge, region.y, edge, region.h),
+            IRect::new(region.right(), region.y, edge, region.h),
         ];
         let mut edges: [HWND; 4] = [null_mut(); 4];
         for (i, r) in rects.iter().enumerate() {
@@ -1552,8 +1578,8 @@ pub fn start(region: IRect, force_format: Option<RecordFormat>) {
             WS_POPUP,
             bx,
             by,
-            BAR_W,
-            BAR_H,
+            bar_w,
+            bar_h,
             null_mut(),
             null_mut(),
             hinstance,
@@ -1587,6 +1613,7 @@ pub fn start(region: IRect, force_format: Option<RecordFormat>) {
             ui_last: Instant::now(),
             frame,
             present: Vec::new(),
+            scale,
             btn_pause,
             btn_finish,
             btn_cancel,
@@ -1594,7 +1621,7 @@ pub fn start(region: IRect, force_format: Option<RecordFormat>) {
             rx,
         };
         RECORD.with(|c| *c.borrow_mut() = Some(session));
-        SetWindowPos(bar, HWND_TOPMOST, bx, by, BAR_W, BAR_H, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        SetWindowPos(bar, HWND_TOPMOST, bx, by, bar_w, bar_h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         // Clear stale key taps from the selection step, then start the UI timer.
         let _ = GetAsyncKeyState(VK_RETURN as i32);
         let _ = GetAsyncKeyState(VK_ESCAPE as i32);

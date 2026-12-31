@@ -12,6 +12,7 @@ use windows_sys::core::PCWSTR;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -137,6 +138,9 @@ struct Session {
     hwnd: HWND,
     sw: i32,
     sh: i32,
+    /// UI scale factor: physical pixels per 96-DPI logical pixel (1.0 at 100%,
+    /// 1.5 at 150%, 2.0 at 200%). All toolbar / chrome geometry scales by this.
+    ui_scale: f32,
     /// Virtual-screen origin of the captured image.
     ox: i32,
     oy: i32,
@@ -258,6 +262,8 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
     if hwnd.is_null() {
         return Err("无法创建覆盖窗口".into());
     }
+    let ui_scale = detect_ui_scale(hwnd);
+    render::set_ui_scale(ui_scale);
 
     let mut styles = [ShapeStyle::default(); Tool::ALL.len()];
     styles[Tool::Text.index()].text_size =
@@ -266,6 +272,7 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         hwnd,
         sw,
         sh,
+        ui_scale,
         ox,
         oy,
         base,
@@ -349,11 +356,66 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
     Ok(())
 }
 
+/// Overlay UI scale: physical pixels per 96-DPI logical pixel. An explicit
+/// `SNOWSHOT_UI_SCALE` environment value wins (handy for testing or forcing a
+/// larger UI on very dense panels); otherwise it follows the DPI of the monitor
+/// the overlay was created on.
+fn detect_ui_scale(hwnd: HWND) -> f32 {
+    if let Some(f) = render::ui_scale_override() {
+        return f;
+    }
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi >= 48 {
+            dpi as f32 / 96.0
+        } else {
+            1.0
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
 impl Session {
+    /// Physical mouse coordinates -> logical UI coordinates (for hit testing
+    /// against the logical toolbar / style bar / property bar rectangles).
+    fn to_logical_pt(&self, x: i32, y: i32) -> (i32, i32) {
+        let k = self.ui_scale;
+        if (k - 1.0).abs() < 0.001 {
+            (x, y)
+        } else {
+            ((x as f32 / k).round() as i32, (y as f32 / k).round() as i32)
+        }
+    }
+
+    /// Physical rectangle -> logical UI rectangle (layout input).
+    fn to_logical_rect(&self, r: IRect) -> IRect {
+        let k = self.ui_scale;
+        if (k - 1.0).abs() < 0.001 {
+            return r;
+        }
+        let x = (r.x as f32 / k).round() as i32;
+        let y = (r.y as f32 / k).round() as i32;
+        let x1 = ((r.x + r.w) as f32 / k).round() as i32;
+        let y1 = ((r.y + r.h) as f32 / k).round() as i32;
+        IRect::new(x, y, (x1 - x).max(0), (y1 - y).max(0))
+    }
+
+    /// Logical UI rectangle -> physical pixels (dirty-rect tracking).
+    fn to_physical_rect(&self, r: IRect) -> IRect {
+        let k = self.ui_scale;
+        if (k - 1.0).abs() < 0.001 {
+            return r;
+        }
+        let x = (r.x as f32 * k).round() as i32;
+        let y = (r.y as f32 * k).round() as i32;
+        let x1 = ((r.x + r.w) as f32 * k).round() as i32;
+        let y1 = ((r.y + r.h) as f32 * k).round() as i32;
+        IRect::new(x, y, (x1 - x).max(0), (y1 - y).max(0))
+    }
+
     fn current_style(&self) -> ShapeStyle {
         let i = self.tool.index().min(self.styles.len() - 1);
         self.styles[i]
@@ -376,6 +438,16 @@ fn effective_shapes(s: &Session) -> &[Shape] {
     match s.live_shapes.as_deref() {
         Some(v) => v,
         None => s.store.shapes(),
+    }
+}
+
+/// Scale a logical repaint margin to physical pixels (rounded up so lifted /
+/// animated UI is fully covered on high-DPI displays).
+fn scale_margin(m: i32, k: f32) -> i32 {
+    if (k - 1.0).abs() < 0.001 {
+        m
+    } else {
+        (m as f32 * k).ceil() as i32
     }
 }
 
@@ -433,6 +505,7 @@ fn redraw(s: &mut Session) {
     let show_handles = s.stage == Stage::Adjust && s.drag.is_none();
     let key = stage_key(s, show_handles);
     let stage_changed = s.full_present || s.stage_key != Some(key);
+    let k = s.ui_scale;
 
     // ---- Stage layer: base + annotations + selection chrome ----
     if stage_changed {
@@ -461,14 +534,24 @@ fn redraw(s: &mut Session) {
             .into_iter()
             .flatten()
         {
-            render::copy_rect(&mut s.frame, &s.cached_stage, &expand_rect(r, 24, s.sw, s.sh));
+            render::copy_rect(
+                &mut s.frame,
+                &s.cached_stage,
+                &expand_rect(r, scale_margin(24, k), s.sw, s.sh),
+            );
         }
     }
 
     // ---- UI layer: toolbar, secondary bubble, hint ----
+    // Layout runs in logical (96-DPI) pixels; `with_draw_scale` maps every
+    // drawn coordinate/width to physical pixels so the bar keeps its visual
+    // size on high-DPI (4K) displays.
+    let lsw = (s.sw as f32 / k).round().max(1.0) as i32;
+    let lsh = (s.sh as f32 / k).round().max(1.0) as i32;
     if s.stage == Stage::Adjust && s.drag.is_none() && s.edit.is_none() {
         if let Some(sel) = s.sel {
-            let tb = render::layout_toolbar(&sel, s.sw, s.sh);
+            let lsel = s.to_logical_rect(sel);
+            let tb = render::layout_toolbar(&lsel, lsw, lsh);
             let pill_xy = match s.pill {
                 Some(p) => {
                     let t = ((Instant::now().duration_since(p.start).as_secs_f32() * 1000.0)
@@ -494,27 +577,31 @@ fn redraw(s: &mut Session) {
                 appear: e_appear,
                 lift: (1.0 - e_appear) * 10.0,
             };
-            render::draw_toolbar(
-                &mut s.frame,
-                &tb,
-                s.tool,
-                s.store.can_undo(),
-                s.store.can_redo(),
-                &fx,
-            );
+            render::with_draw_scale(k, || {
+                render::draw_toolbar(
+                    &mut s.frame,
+                    &tb,
+                    s.tool,
+                    s.store.can_undo(),
+                    s.store.can_redo(),
+                    &fx,
+                );
+            });
             let spec = render::style_spec(s.tool);
-            let sb_opt = render::layout_style_bar(&tb, s.sw, s.sh, spec);
+            let sb_opt = render::layout_style_bar(&tb, lsw, lsh, spec);
             if let Some(sb) = &sb_opt {
                 let se = e_appear * theme::ease_out_cubic(s.style_appear);
-                render::draw_style_bar(
-                    &mut s.frame,
-                    sb,
-                    s.stroke,
-                    s.color_idx,
-                    &s.style_hover_amt,
-                    se,
-                    (1.0 - se) * 8.0,
-                );
+                render::with_draw_scale(k, || {
+                    render::draw_style_bar(
+                        &mut s.frame,
+                        sb,
+                        s.stroke,
+                        s.color_idx,
+                        &s.style_hover_amt,
+                        se,
+                        (1.0 - se) * 8.0,
+                    );
+                });
             }
             s.style_bar = sb_opt;
 
@@ -528,17 +615,19 @@ fn redraw(s: &mut Session) {
                     .unwrap_or(tb.pill.x + tb.pill.w / 2);
                 let style = s.current_style();
                 if let Some(pb) =
-                    render::layout_prop_bar(&tb, s.tool, &style, s.sw, s.sh, anchor_x)
+                    render::layout_prop_bar(&tb, s.tool, &style, lsw, lsh, anchor_x)
                 {
                     let pe = theme::ease_out_cubic(s.prop_appear);
-                    render::draw_prop_bar(
-                        &mut s.frame,
-                        &pb,
-                        &s.prop_hover_amt,
-                        s.prop_press,
-                        pe,
-                        (1.0 - pe) * 4.0,
-                    );
+                    render::with_draw_scale(k, || {
+                        render::draw_prop_bar(
+                            &mut s.frame,
+                            &pb,
+                            &s.prop_hover_amt,
+                            s.prop_press,
+                            pe,
+                            (1.0 - pe) * 4.0,
+                        );
+                    });
                     s.prop_bar = Some(pb);
                 } else {
                     s.prop_bar = None;
@@ -564,10 +653,10 @@ fn redraw(s: &mut Session) {
         None
     };
 
-    // ---- Dirty-rect present ----
-    let cur_tb = s.toolbar.as_ref().map(|tb| tb.pill);
-    let cur_style = s.style_bar.as_ref().map(|b| b.bar);
-    let cur_prop = s.prop_bar.as_ref().map(|pb| pb.bar);
+    // ---- Dirty-rect present (all rectangles physical) ----
+    let cur_tb = s.toolbar.as_ref().map(|tb| s.to_physical_rect(tb.pill));
+    let cur_style = s.style_bar.as_ref().map(|b| s.to_physical_rect(b.bar));
+    let cur_prop = s.prop_bar.as_ref().map(|pb| s.to_physical_rect(pb.bar));
     let cur_shape_bounds = render::shapes_bounds(effective_shapes(s), s.current.as_ref());
 
     let sel_presence_changed = s.prev_sel.is_some() != s.sel.is_some();
@@ -576,7 +665,7 @@ fn redraw(s: &mut Session) {
     let (sw_, sh_) = (s.sw, s.sh);
     let mut dirty: Option<IRect> = None;
     let add = |r: IRect, m: i32, dirty: &mut Option<IRect>| {
-        *dirty = union_rect(*dirty, expand_rect(r, m, sw_, sh_));
+        *dirty = union_rect(*dirty, expand_rect(r, scale_margin(m, k), sw_, sh_));
     };
     for r in [
         s.prev_tb.map(|r| (r, 24)),
@@ -634,19 +723,19 @@ fn draw_hint(s: &mut Session) -> Option<IRect> {
     if e <= 0.01 {
         return None;
     }
-    const PX: f32 = 13.0;
-    const CAP_PX: f32 = 12.0;
-    let label_m = text::rasterize_cached("拖动框选区域", PX)?;
-    let enter_m = text::rasterize_semibold("Enter", CAP_PX)?;
-    let esc_m = text::rasterize_semibold("Esc", CAP_PX)?;
-    let done_m = text::rasterize_cached("完成", PX)?;
-    let cancel_m = text::rasterize_cached("取消", PX)?;
+    // Logical 96-DPI metrics scaled to physical pixels by the session UI scale.
+    let k = s.ui_scale;
+    let label_m = text::rasterize_cached_weight("拖动框选区域", 13.0 * k, 400)?;
+    let enter_m = text::rasterize_cached_weight("Enter", 12.0 * k, 600)?;
+    let esc_m = text::rasterize_cached_weight("Esc", 12.0 * k, 600)?;
+    let done_m = text::rasterize_cached_weight("完成", 13.0 * k, 400)?;
+    let cancel_m = text::rasterize_cached_weight("取消", 13.0 * k, 400)?;
 
-    let cap_h = 22.0;
-    let cap_pad = 7.0;
+    let cap_h = 22.0 * k;
+    let cap_pad = 7.0 * k;
     let enter_w = enter_m.width as f32 + cap_pad * 2.0;
     let esc_w = esc_m.width as f32 + cap_pad * 2.0;
-    let (dot_w, gap, sub_gap, pad_x, row_h) = (4.0_f32, 9.0_f32, 5.0_f32, 14.0_f32, 36.0_f32);
+    let (dot_w, gap, sub_gap, pad_x, row_h) = (4.0 * k, 9.0 * k, 5.0 * k, 14.0 * k, 36.0 * k);
     let content_w = label_m.width as f32
         + gap
         + dot_w
@@ -661,8 +750,8 @@ fn draw_hint(s: &mut Session) -> Option<IRect> {
         + sub_gap
         + cancel_m.width as f32;
     let w = content_w + pad_x * 2.0;
-    let x = ((s.sw as f32 - w) / 2.0).max(6.0);
-    let y = 20.0 - 6.0 * (1.0 - e);
+    let x = ((s.sw as f32 - w) / 2.0).max(6.0 * k);
+    let y = 20.0 * k - 6.0 * k * (1.0 - e);
     let a = e;
 
     // Flat info bar (SnowAir style): translucent dark fill, hairline border,
@@ -673,17 +762,17 @@ fn draw_hint(s: &mut Session) -> Option<IRect> {
         y,
         w,
         row_h,
-        10.0,
+        10.0 * k,
         theme::with_alpha(theme::SURFACE, 0.90 * a),
     );
     render::stroke_round_rect(
         &mut s.frame,
-        x + 0.5,
-        y + 0.5,
-        w - 1.0,
-        row_h - 1.0,
-        9.5,
-        1.0,
+        x + 0.5 * k,
+        y + 0.5 * k,
+        w - k,
+        row_h - k,
+        9.5 * k,
+        k,
         theme::with_alpha(theme::EDGE_BORDER, a),
     );
 
@@ -718,16 +807,16 @@ fn draw_hint(s: &mut Session) -> Option<IRect> {
     dot(&mut s.frame, cx);
     cx += dot_w + gap;
     let cap_y = cy - cap_h / 2.0;
-    render::fill_round_rect(&mut s.frame, cx, cap_y + 1.0, enter_w, cap_h, 6.0, [0, 0, 0, (90.0 * a) as u8]);
-    render::fill_round_rect(&mut s.frame, cx, cap_y, enter_w, cap_h, 6.0, [255, 255, 255, (30.0 * a) as u8]);
+    render::fill_round_rect(&mut s.frame, cx, cap_y + k, enter_w, cap_h, 6.0 * k, [0, 0, 0, (90.0 * a) as u8]);
+    render::fill_round_rect(&mut s.frame, cx, cap_y, enter_w, cap_h, 6.0 * k, [255, 255, 255, (30.0 * a) as u8]);
     render::stroke_round_rect(
         &mut s.frame,
-        cx + 0.5,
-        cap_y + 0.5,
-        enter_w - 1.0,
-        cap_h - 1.0,
-        5.5,
-        1.0,
+        cx + 0.5 * k,
+        cap_y + 0.5 * k,
+        enter_w - k,
+        cap_h - k,
+        5.5 * k,
+        k,
         [255, 255, 255, (48.0 * a) as u8],
     );
     blend(&mut s.frame, &enter_m, cx + cap_pad, theme::with_alpha(theme::TEXT_PRIMARY, a));
@@ -738,16 +827,16 @@ fn draw_hint(s: &mut Session) -> Option<IRect> {
     // 3) [Esc] 取消
     dot(&mut s.frame, cx);
     cx += dot_w + gap;
-    render::fill_round_rect(&mut s.frame, cx, cap_y + 1.0, esc_w, cap_h, 6.0, [0, 0, 0, (90.0 * a) as u8]);
-    render::fill_round_rect(&mut s.frame, cx, cap_y, esc_w, cap_h, 6.0, [255, 255, 255, (30.0 * a) as u8]);
+    render::fill_round_rect(&mut s.frame, cx, cap_y + k, esc_w, cap_h, 6.0 * k, [0, 0, 0, (90.0 * a) as u8]);
+    render::fill_round_rect(&mut s.frame, cx, cap_y, esc_w, cap_h, 6.0 * k, [255, 255, 255, (30.0 * a) as u8]);
     render::stroke_round_rect(
         &mut s.frame,
-        cx + 0.5,
-        cap_y + 0.5,
-        esc_w - 1.0,
-        cap_h - 1.0,
-        5.5,
-        1.0,
+        cx + 0.5 * k,
+        cap_y + 0.5 * k,
+        esc_w - k,
+        cap_h - k,
+        5.5 * k,
+        k,
         [255, 255, 255, (48.0 * a) as u8],
     );
     blend(&mut s.frame, &esc_m, cx + cap_pad, theme::with_alpha(theme::TEXT_PRIMARY, a));
@@ -1214,12 +1303,15 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
         return;
     }
 
+    // UI widgets live in logical coordinates; the mouse is in physical pixels.
+    let (lx, ly) = s.to_logical_pt(x, y);
+
     // 1) The style bar sits under the toolbar and gets the first hit test;
     //    clicks on its chrome are swallowed, hits pick a width or a colour.
     if s.stage == Stage::Adjust {
         if let Some(sb) = s.style_bar.as_ref() {
-            if sb.bar.contains(x, y) {
-                if let Some(hit) = render::hit_style_bar(sb, x, y) {
+            if sb.bar.contains(lx, ly) {
+                if let Some(hit) = render::hit_style_bar(sb, lx, ly) {
                     match hit {
                         StyleHit::Width(i) => {
                             s.stroke = STROKE_WIDTHS[i.min(STROKE_WIDTHS.len() - 1)];
@@ -1240,8 +1332,8 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
     // 2) Contextual property bar floats above the toolbar; clicks on its
     //    chrome are swallowed, clicks on a chip change the tool style.
     if s.stage == Stage::Adjust && s.prop_open {
-        let hit = s.prop_bar.as_ref().filter(|pb| pb.bar.contains(x, y)).map(|pb| {
-            (render::hit_prop_bar(pb, x, y), pb.bar)
+        let hit = s.prop_bar.as_ref().filter(|pb| pb.bar.contains(lx, ly)).map(|pb| {
+            (render::hit_prop_bar(pb, lx, ly), pb.bar)
         });
         if let Some((chip, _)) = hit {
             if let Some(idx) = chip {
@@ -1254,7 +1346,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
 
     // 3) Toolbar buttons.
     if s.stage == Stage::Adjust {
-        if let Some(idx) = s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, x, y)) {
+        if let Some(idx) = s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, lx, ly)) {
             s.press_btn = Some(idx);
             click_button(s, idx);
             return;
@@ -1294,7 +1386,8 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                 return;
             };
             if s.tool == Tool::Select {
-                let handle = hit_handle(&sel, x, y, 9);
+                let tol = (9.0 * s.ui_scale).round() as i32;
+                let handle = hit_handle(&sel, x, y, tol);
                 if is_double && handle.is_none() && sel.contains(x, y) {
                     if finish(s, false) {
                         s.want_close = true;
@@ -1374,27 +1467,28 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
 fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
     // Hover highlight when idle over the style bar / property bar / toolbar.
     if s.stage == Stage::Adjust && s.drag.is_none() && s.edit.is_none() {
+        let (lx, ly) = s.to_logical_pt(x, y);
         let style_inside = s
             .style_bar
             .as_ref()
-            .map(|sb| sb.bar.contains(x, y))
+            .map(|sb| sb.bar.contains(lx, ly))
             .unwrap_or(false);
         let style_hit = if style_inside {
-            s.style_bar.as_ref().and_then(|sb| render::hit_style_bar(sb, x, y))
+            s.style_bar.as_ref().and_then(|sb| render::hit_style_bar(sb, lx, ly))
         } else {
             None
         };
         let prop_inside = !style_inside
-            && s.prop_bar.as_ref().map(|pb| pb.bar.contains(x, y)).unwrap_or(false);
+            && s.prop_bar.as_ref().map(|pb| pb.bar.contains(lx, ly)).unwrap_or(false);
         let prop_idx = if prop_inside {
-            s.prop_bar.as_ref().and_then(|pb| render::hit_prop_bar(pb, x, y))
+            s.prop_bar.as_ref().and_then(|pb| render::hit_prop_bar(pb, lx, ly))
         } else {
             None
         };
         let btn_idx = if style_inside || prop_inside {
             None
         } else {
-            s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, x, y))
+            s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, lx, ly))
         };
         if style_hit != s.style_hover
             || prop_idx != s.prop_hover
@@ -1892,6 +1986,7 @@ unsafe extern "system" fn overlay_wndproc(
                 unsafe {
                     KillTimer(hwnd, ANIM_TIMER_ID);
                 }
+                crate::render::set_ui_scale(1.0);
                 handled = Some(0);
             }
             _ => {}

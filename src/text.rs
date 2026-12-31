@@ -227,11 +227,6 @@ pub fn rasterize_cached_weight(text: &str, px_height: f32, weight: u32) -> Optio
     Some(mask)
 }
 
-/// Regular-weight cached text.
-pub fn rasterize_cached(text: &str, px_height: f32) -> Option<Rc<TextMask>> {
-    rasterize_cached_weight(text, px_height, 400)
-}
-
 /// Semibold cached text (headings, numbers, keycaps).
 pub fn rasterize_semibold(text: &str, px_height: f32) -> Option<Rc<TextMask>> {
     rasterize_cached_weight(text, px_height, 600)

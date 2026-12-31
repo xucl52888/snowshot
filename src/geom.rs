@@ -21,10 +21,6 @@ impl IRect {
         self.y + self.h
     }
 
-    pub fn center_x(&self) -> i32 {
-        self.x + self.w / 2
-    }
-
     /// Normalised rectangle from two arbitrary corner points (clamped by the caller).
     pub fn from_points(ax: i32, ay: i32, bx: i32, by: i32) -> Self {
         let x = ax.min(bx);

@@ -1335,6 +1335,8 @@ struct ScrollSession {
     height: usize,
     frame: Pixmap,
     present: Vec<u8>,
+    /// UI scale of the control bar (physical pixels per 96-DPI logical pixel).
+    scale: f32,
     status: String,
     warn: bool,
     hover: Option<usize>,
@@ -1371,7 +1373,25 @@ fn cursor_pos(lparam: LPARAM) -> (i32, i32) {
     (x, y)
 }
 
+impl ScrollSession {
+    /// Physical mouse coordinates -> logical bar coordinates.
+    fn logical_pt(&self, x: i32, y: i32) -> (i32, i32) {
+        if (self.scale - 1.0).abs() < 0.001 {
+            (x, y)
+        } else {
+            ((x as f32 / self.scale).round() as i32, (y as f32 / self.scale).round() as i32)
+        }
+    }
+}
+
 fn redraw_bar(s: &mut ScrollSession) {
+    // Everything below draws in 96-DPI logical coordinates; the draw guard maps
+    // them onto the scaled frame (BAR_W x BAR_H logical, scaled physical).
+    render::with_draw_scale(s.scale, || redraw_bar_scaled(s));
+    crate::overlay::present_pixmap(s.bar, &s.frame, &mut s.present);
+}
+
+fn redraw_bar_scaled(s: &mut ScrollSession) {
     let (bw, bh) = (BAR_W as f32, BAR_H as f32);
     // Flat SnowAir-style bar: solid dark fill + hairline border, no shadow.
     render::fill_rect(&mut s.frame, 0.0, 0.0, bw, bh, theme::SURFACE);
@@ -1509,7 +1529,6 @@ fn redraw_bar(s: &mut ScrollSession) {
         }
     }
 
-    crate::overlay::present_pixmap(s.bar, &s.frame, &mut s.present);
 }
 
 /// Ease hover intensities towards the hovered button. Returns true on change.
@@ -1968,6 +1987,7 @@ unsafe extern "system" fn bar_wndproc(
             }
             WM_MOUSEMOVE => {
                 let (x, y) = cursor_pos(lparam);
+                let (x, y) = s.logical_pt(x, y);
                 let hover = if s.btn_auto.contains(x, y) {
                     Some(2)
                 } else if s.btn_finish.contains(x, y) {
@@ -1984,6 +2004,7 @@ unsafe extern "system" fn bar_wndproc(
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = cursor_pos(lparam);
+                let (x, y) = s.logical_pt(x, y);
                 if s.btn_auto.contains(x, y) {
                     toggle_auto(s);
                 } else if s.btn_finish.contains(x, y) {
@@ -2027,23 +2048,28 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
     register_classes();
     let (btn_finish, btn_cancel) = bar_buttons();
     let btn_auto = bar_auto_button();
+    // Control bar follows the display DPI like the overlay toolbar.
+    let scale = crate::render::default_ui_scale();
+    let sc = |v: i32| (v as f32 * scale).round() as i32;
+    let (bar_w, bar_h) = (sc(BAR_W).max(1), sc(BAR_H).max(1));
+    let edge = sc(EDGE).max(2);
 
     // Place the bar outside the captured region whenever the screen allows it,
     // so it never ends up in the stitched frames.
-    let mut bx = rx + (rw - BAR_W) / 2;
+    let mut bx = rx + (rw - bar_w) / 2;
     let by;
-    if ry + rh + 12 + BAR_H <= scr.y + scr.h {
-        by = ry + rh + 12;
-    } else if ry - 12 - BAR_H >= scr.y {
-        by = ry - 12 - BAR_H;
+    if ry + rh + sc(12) + bar_h <= scr.y + scr.h {
+        by = ry + rh + sc(12);
+    } else if ry - sc(12) - bar_h >= scr.y {
+        by = ry - sc(12) - bar_h;
     } else {
-        by = (ry + 10).clamp(scr.y, (scr.y + scr.h - BAR_H).max(scr.y));
-        bx = (rx + 10).clamp(scr.x, (scr.x + scr.w - BAR_W).max(scr.x));
+        by = (ry + sc(10)).clamp(scr.y, (scr.y + scr.h - bar_h).max(scr.y));
+        bx = (rx + sc(10)).clamp(scr.x, (scr.x + scr.w - bar_w).max(scr.x));
     }
-    bx = bx.clamp(scr.x, (scr.x + scr.w - BAR_W).max(scr.x));
-    let by = by.clamp(scr.y, (scr.y + scr.h - BAR_H).max(scr.y));
+    bx = bx.clamp(scr.x, (scr.x + scr.w - bar_w).max(scr.x));
+    let by = by.clamp(scr.y, (scr.y + scr.h - bar_h).max(scr.y));
 
-    let Some(frame) = Pixmap::new(BAR_W as u32, BAR_H as u32) else {
+    let Some(frame) = Pixmap::new(bar_w as u32, bar_h as u32) else {
         return;
     };
     let budget = (MAX_CANVAS_BYTES / (rw as usize * 4).max(1)).max(rh as usize * 2);
@@ -2053,10 +2079,10 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
     unsafe {
         let hinstance = GetModuleHandleW(null_mut());
         let rects = [
-            IRect::new(rx - EDGE, ry - EDGE, rw + EDGE * 2, EDGE),
-            IRect::new(rx - EDGE, ry + rh, rw + EDGE * 2, EDGE),
-            IRect::new(rx - EDGE, ry, EDGE, rh),
-            IRect::new(rx + rw, ry, EDGE, rh),
+            IRect::new(rx - edge, ry - edge, rw + edge * 2, edge),
+            IRect::new(rx - edge, ry + rh, rw + edge * 2, edge),
+            IRect::new(rx - edge, ry, edge, rh),
+            IRect::new(rx + rw, ry, edge, rh),
         ];
         let mut edges: [HWND; 4] = [null_mut(); 4];
         for (i, r) in rects.iter().enumerate() {
@@ -2087,8 +2113,8 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             WS_POPUP,
             bx,
             by,
-            BAR_W,
-            BAR_H,
+            bar_w,
+            bar_h,
             null_mut(),
             null_mut(),
             hinstance,
@@ -2124,6 +2150,7 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             height: 0,
             frame,
             present: Vec::new(),
+            scale,
             status: "滚动截图中 · 开始滚动页面".to_string(),
             warn: false,
             hover: None,
@@ -2155,8 +2182,8 @@ pub fn start(x: i32, y: i32, w: i32, h: i32) {
             HWND_TOPMOST,
             bx,
             by,
-            BAR_W,
-            BAR_H,
+            bar_w,
+            bar_h,
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
         // Clear stale key taps from the selection step, then start the timer.

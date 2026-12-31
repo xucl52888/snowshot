@@ -43,7 +43,6 @@ const TB_PAD: i32 = 8;
 const TB_H: i32 = 48;
 const TB_GAP: i32 = 14;
 const N_TOOLS: i32 = 11;
-const N_COLORS: i32 = 6;
 const N_WIDTHS: i32 = 3;
 const PILL_W: i32 = N_TOOLS * TB_BTN + TB_GAP + 4 * TB_BTN + TB_GAP + 5 * TB_BTN + TB_PAD * 2;
 const STYLE_H: i32 = 40;
@@ -105,6 +104,8 @@ fn parse_quad(s: &str) -> (i32, i32, i32, i32) {
 struct Layout {
     pill_x: i32,
     pill_y: i32,
+    /// UI scale (same as the overlay's: `SNOWSHOT_UI_SCALE` env override).
+    scale: f32,
     /// Currently selected tool index (0 = Select .. 10 = Eraser), tracked from
     /// the commands so style-bar slots match what the bar actually shows.
     tool: i32,
@@ -122,23 +123,28 @@ fn style_has_colors(tool: i32) -> bool {
 impl Layout {
     /// Toolbar button index → centre. Order: tools(0..10), scroll(11), ocr(12),
     /// record(13), gif(14), undo(15), redo(16), pin(17), cancel(18), finish(19).
+    fn scaled(&self, logical: i32) -> i32 {
+        (logical as f32 * self.scale).round() as i32
+    }
+
     fn slot(&self, slot: i32) -> (i32, i32) {
-        let mut x = self.pill_x + TB_PAD;
+        let cy = self.pill_y + self.scaled(TB_H) / 2;
+        let mut x = self.pill_x + self.scaled(TB_PAD);
         if slot < N_TOOLS {
-            return (x + slot * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2);
+            return (x + self.scaled(slot * TB_BTN + TB_BTN / 2), cy);
         }
-        x += N_TOOLS * TB_BTN + TB_GAP;
+        x += self.scaled(N_TOOLS * TB_BTN + TB_GAP);
         let after = slot - N_TOOLS; // 0..3 utilities, then gap, 4..8 actions
         if after < 4 {
-            return (x + after * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2);
+            return (x + self.scaled(after * TB_BTN + TB_BTN / 2), cy);
         }
-        x += 4 * TB_BTN + TB_GAP;
-        (x + (after - 4) * TB_BTN + TB_BTN / 2, self.pill_y + TB_H / 2)
+        x += self.scaled(4 * TB_BTN + TB_GAP);
+        (x + self.scaled((after - 4) * TB_BTN + TB_BTN / 2), cy)
     }
 
     /// Style bar sits 8px under the toolbar, left-aligned with it.
     fn style_y(&self) -> i32 {
-        self.pill_y + TB_H + 8 + STYLE_H / 2
+        self.pill_y + self.scaled(TB_H + 8 + STYLE_H / 2)
     }
 
     fn width_slot(&self, i: i32) -> (i32, i32) {
@@ -146,7 +152,7 @@ impl Layout {
             println!("note: tool {} shows no width dots", self.tool);
         }
         (
-            self.pill_x + STYLE_PAD + i * STYLE_W_SLOT + STYLE_W_SLOT / 2,
+            self.pill_x + self.scaled(STYLE_PAD + i * STYLE_W_SLOT + STYLE_W_SLOT / 2),
             self.style_y(),
         )
     }
@@ -161,8 +167,11 @@ impl Layout {
         } else {
             0
         };
-        let x0 = self.pill_x + STYLE_PAD + width_part;
-        (x0 + i * STYLE_C_SLOT + STYLE_C_SLOT / 2, self.style_y())
+        let x0 = self.pill_x + self.scaled(STYLE_PAD + width_part);
+        (
+            x0 + self.scaled(i * STYLE_C_SLOT + STYLE_C_SLOT / 2),
+            self.style_y(),
+        )
     }
 }
 
@@ -194,25 +203,34 @@ fn main() {
         println!("selection ({x0},{y0})->({x1},{y1})");
 
         // Toolbar is right-aligned with the selection, clamped to the screen.
+        // Geometry scales by the overlay UI scale (`SNOWSHOT_UI_SCALE`).
+        let scale = std::env::var("SNOWSHOT_UI_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|f| f.is_finite() && (0.75..=4.0).contains(f))
+            .unwrap_or(1.0);
+        let sc = |v: i32| (v as f32 * scale).round() as i32;
         let sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        let mut pill_x = x1 - PILL_W;
-        if pill_x + PILL_W > sw - 6 {
-            pill_x = sw - 6 - PILL_W;
+        let pill_w = sc(PILL_W);
+        let mut pill_x = x1 - pill_w;
+        if pill_x + pill_w > sw - sc(6) {
+            pill_x = sw - sc(6) - pill_w;
         }
-        if pill_x < 6 {
-            pill_x = 6;
+        if pill_x < sc(6) {
+            pill_x = sc(6);
         }
-        let mut pill_y = y1 + 12;
-        if pill_y + TB_H > sh - 6 {
-            pill_y = y0 - 12 - TB_H;
+        let mut pill_y = y1 + sc(12);
+        if pill_y + sc(TB_H) > sh - sc(6) {
+            pill_y = y0 - sc(12) - sc(TB_H);
         }
-        if pill_y < 6 {
-            pill_y = 6;
+        if pill_y < sc(6) {
+            pill_y = sc(6);
         }
         let mut lay = Layout {
             pill_x,
             pill_y,
+            scale,
             tool: 0,
         };
 

@@ -1,6 +1,7 @@
 //! All 2D painting on tiny-skia pixmaps: annotations, dim mask, selection
 //! chrome, toolbar and its vector icons.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
@@ -18,6 +19,84 @@ use crate::text::{self, TextMask};
 use crate::theme;
 
 // ---------------------------------------------------------------------------
+// UI scale: logical (96-DPI) pixels -> physical pixels
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Session UI scale read by self-contained physical-coordinate UI such as
+    /// the selection chrome. 1.0 on standard-DPI displays.
+    static UI_SCALE: Cell<f32> = const { Cell::new(1.0) };
+    /// Logical-to-physical scale applied by the paint primitives while inside
+    /// `with_draw_scale` (overlay toolbar / style bar / property bar). 1.0
+    /// everywhere else so annotations and full-screen blits stay 1:1.
+    static DRAW_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+/// UI scale of the active overlay session (1.0 by default).
+pub fn ui_scale() -> f32 {
+    UI_SCALE.get()
+}
+
+pub fn set_ui_scale(s: f32) {
+    UI_SCALE.set(s.clamp(0.5, 6.0));
+}
+
+/// Explicit `SNOWSHOT_UI_SCALE` override (0.75–4.0), if set to a valid value.
+/// Useful for testing and for forcing a larger UI on very dense panels.
+pub fn ui_scale_override() -> Option<f32> {
+    let v = std::env::var("SNOWSHOT_UI_SCALE").ok()?;
+    let f = v.trim().parse::<f32>().ok()?;
+    (f.is_finite() && (0.75..=4.0).contains(&f)).then_some(f)
+}
+
+/// Preferred UI scale for auxiliary windows (scroll / record control bars):
+/// the env override, else the system DPI / 96.
+pub fn default_ui_scale() -> f32 {
+    if let Some(f) = ui_scale_override() {
+        return f;
+    }
+    unsafe {
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForSystem();
+        if dpi >= 48 {
+            dpi as f32 / 96.0
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Current logical-to-physical drawing scale (1.0 outside `with_draw_scale`).
+pub fn draw_scale() -> f32 {
+    DRAW_SCALE.get()
+}
+
+/// Run `f` with the paint primitives scaling every logical coordinate, width,
+/// radius and dash by `k` about the origin. Lets the toolbar keep drawing in
+/// 96-DPI logical pixels while landing crisply on high-DPI (4K) displays.
+pub fn with_draw_scale<R>(k: f32, f: impl FnOnce() -> R) -> R {
+    struct Restore(f32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DRAW_SCALE.set(self.0);
+        }
+    }
+    let prev = DRAW_SCALE.replace(k.clamp(0.5, 6.0));
+    let _restore = Restore(prev);
+    f()
+}
+
+#[inline]
+fn sc(v: f32) -> f32 {
+    v * DRAW_SCALE.get()
+}
+
+#[inline]
+fn sc_xy(x: f32, y: f32) -> (f32, f32) {
+    let k = DRAW_SCALE.get();
+    (x * k, y * k)
+}
+
+// ---------------------------------------------------------------------------
 // Small paint helpers
 // ---------------------------------------------------------------------------
 
@@ -29,7 +108,7 @@ fn solid(rgba: [u8; 4]) -> Paint<'static> {
 }
 
 fn frect(x: f32, y: f32, w: f32, h: f32) -> Option<Rect> {
-    Rect::from_xywh(x, y, w, h)
+    Rect::from_xywh(sc(x), sc(y), sc(w), sc(h))
 }
 
 pub fn fill_rect(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
@@ -132,7 +211,7 @@ pub fn stroke_round_rect(
     }
     if let Some(path) = rounded_rect_path(x, y, w, h, radius) {
         let stroke = Stroke {
-            width,
+            width: sc(width),
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
@@ -160,8 +239,8 @@ pub fn fill_round_rect_gradient(
         return;
     };
     let Some(shader) = LinearGradient::new(
-        Point::from_xy(x, y),
-        Point::from_xy(x, y + h),
+        Point::from_xy(sc(x), sc(y)),
+        Point::from_xy(sc(x), sc(y + h)),
         vec![
             GradientStop::new(0.0, Color::from_rgba8(top[0], top[1], top[2], top[3])),
             GradientStop::new(1.0, Color::from_rgba8(bottom[0], bottom[1], bottom[2], bottom[3])),
@@ -200,6 +279,7 @@ pub fn draw_panel(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, t: f
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let (x, y, w, h, r) = (sc(x), sc(y), sc(w), sc(h), sc(r));
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
@@ -223,16 +303,18 @@ fn stroke_poly(pix: &mut Pixmap, pts: &[(f32, f32)], close: bool, width: f32, rg
         return;
     }
     let mut pb = PathBuilder::new();
-    pb.move_to(pts[0].0, pts[0].1);
+    let p0 = sc_xy(pts[0].0, pts[0].1);
+    pb.move_to(p0.0, p0.1);
     for p in &pts[1..] {
-        pb.line_to(p.0, p.1);
+        let q = sc_xy(p.0, p.1);
+        pb.line_to(q.0, q.1);
     }
     if close {
         pb.close();
     }
     if let Some(path) = pb.finish() {
         let stroke = Stroke {
-            width,
+            width: sc(width),
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
@@ -246,9 +328,11 @@ fn fill_poly(pix: &mut Pixmap, pts: &[(f32, f32)], rgba: [u8; 4]) {
         return;
     }
     let mut pb = PathBuilder::new();
-    pb.move_to(pts[0].0, pts[0].1);
+    let p0 = sc_xy(pts[0].0, pts[0].1);
+    pb.move_to(p0.0, p0.1);
     for p in &pts[1..] {
-        pb.line_to(p.0, p.1);
+        let q = sc_xy(p.0, p.1);
+        pb.line_to(q.0, q.1);
     }
     pb.close();
     if let Some(path) = pb.finish() {
@@ -260,6 +344,7 @@ pub fn fill_circle(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, rgba: [u8; 4]) {
     if r <= 0.0 {
         return;
     }
+    let (cx, cy, r) = (sc(cx), sc(cy), sc(r));
     if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
         pix.fill_path(&path, &solid(rgba), FillRule::Winding, Transform::identity(), None);
     }
@@ -270,9 +355,10 @@ pub fn stroke_circle(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, width: f32, rgb
     if r <= 0.0 {
         return;
     }
+    let (cx, cy, r) = (sc(cx), sc(cy), sc(r));
     if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
         let stroke = Stroke {
-            width: width.max(0.5),
+            width: sc(width).max(0.5),
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
@@ -555,10 +641,14 @@ pub fn draw_text_clipped(
     max_w: i32,
     color: [u8; 4],
 ) -> i32 {
-    let Some(mask) = text::rasterize_cached_weight(text, px, weight) else {
+    // Scale-aware: font size, clip width, position and the returned width are
+    // given in logical pixels; the mask is rasterised at the physical size.
+    let k = DRAW_SCALE.get();
+    let Some(mask) = text::rasterize_cached_weight(text, px * k, weight) else {
         return 0;
     };
-    let w = mask.width.min(max_w.max(0));
+    let logical_max_w = (max_w as f32 * k).round() as i32;
+    let w = mask.width.min(logical_max_w.max(0));
     let h = mask.height;
     if w <= 0 || h <= 0 {
         return 0;
@@ -582,8 +672,34 @@ pub fn draw_text_clipped(
             alpha,
         }
     };
-    blend_mask(pix, &m, x, cy - h / 2, color);
-    w
+    let px_x = (x as f32 * k).round() as i32;
+    let px_cy = (cy as f32 * k).round() as i32;
+    blend_mask(pix, &m, px_x, px_cy - h / 2, color);
+    ((w as f32) / k).round() as i32
+}
+
+/// Rasterise a UI label at the current draw scale and centre it on a logical
+/// point `(cx, cy)`. `blend_mask` works in physical pixels, so the scaled
+/// top-left is computed here. Returns the logical width.
+fn draw_ui_text_centered(
+    pix: &mut Pixmap,
+    text: &str,
+    px: f32,
+    weight: u32,
+    cx: f32,
+    cy: f32,
+    color: [u8; 4],
+) -> f32 {
+    let k = DRAW_SCALE.get();
+    let Some(m) = text::rasterize_cached_weight(text, px * k, weight) else {
+        return 0.0;
+    };
+    let lw = m.width as f32 / k;
+    let lh = m.height as f32 / k;
+    let tx = ((cx - lw / 2.0) * k).round() as i32;
+    let ty = ((cy - lh / 2.0) * k).round() as i32;
+    blend_mask(pix, &m, tx, ty, color);
+    lw
 }
 
 // ---------------------------------------------------------------------------
@@ -922,7 +1038,7 @@ fn rounded_rect_at(r: Rect, rad: f32) -> Option<Path> {
 
 fn stroke_round_poly(pix: &mut Pixmap, path: &Path, width: f32, rgba: Rgba) {
     let stroke = Stroke {
-        width: width.max(1.0),
+        width: sc(width).max(1.0),
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Stroke::default()
@@ -1042,29 +1158,59 @@ const HANDLE_SIZE: f32 = 9.0;
 pub fn draw_selection_chrome(pix: &mut Pixmap, sel: &IRect, show_handles: bool) {
     let sw = pix.width() as i32;
     let sh = pix.height() as i32;
+    // The selection lives in physical pixels, so scale the chrome geometry by
+    // the session UI scale (handles, frame stroke, W × H badge).
+    let k = ui_scale();
     dim_outside(pix, sel, DIM[3]);
 
     let (fx, fy, fw, fh) = (sel.x as f32, sel.y as f32, sel.w as f32, sel.h as f32);
     // Frame: dark contact line outside, crisp accent stroke on top.
-    stroke_round_rect(pix, fx - 1.0, fy - 1.0, fw + 2.0, fh + 2.0, 1.0, 2.0, [0, 0, 0, 64]);
-    stroke_round_rect(pix, fx + 0.75, fy + 0.75, fw - 1.5, fh - 1.5, 0.0, 1.5, ACCENT);
+    stroke_round_rect(
+        pix,
+        fx - k,
+        fy - k,
+        fw + 2.0 * k,
+        fh + 2.0 * k,
+        k,
+        2.0 * k,
+        [0, 0, 0, 64],
+    );
+    stroke_round_rect(
+        pix,
+        fx + 0.75 * k,
+        fy + 0.75 * k,
+        fw - 1.5 * k,
+        fh - 1.5 * k,
+        0.0,
+        1.5 * k,
+        ACCENT,
+    );
 
     if show_handles {
-        let half = HANDLE_SIZE * 0.5;
+        let size = HANDLE_SIZE * k;
+        let half = size * 0.5;
         for h in ALL_HANDLES {
             let (hx, hy) = handle_point(sel, h);
             let x = hx as f32 - half;
             let y = hy as f32 - half;
-            fill_round_rect(pix, x - 0.5, y + 0.5, HANDLE_SIZE + 1.0, HANDLE_SIZE + 1.0, 3.4, [0, 0, 0, 84]);
-            fill_round_rect(pix, x, y, HANDLE_SIZE, HANDLE_SIZE, 2.6, [255, 255, 255, 255]);
+            fill_round_rect(
+                pix,
+                x - 0.5 * k,
+                y + 0.5 * k,
+                size + k,
+                size + k,
+                3.4 * k,
+                [0, 0, 0, 84],
+            );
+            fill_round_rect(pix, x, y, size, size, 2.6 * k, [255, 255, 255, 255]);
             stroke_round_rect(
                 pix,
-                x + 0.5,
-                y + 0.5,
-                HANDLE_SIZE - 1.0,
-                HANDLE_SIZE - 1.0,
-                2.2,
-                1.2,
+                x + 0.5 * k,
+                y + 0.5 * k,
+                size - k,
+                size - k,
+                2.2 * k,
+                1.2 * k,
                 ACCENT,
             );
         }
@@ -1072,25 +1218,37 @@ pub fn draw_selection_chrome(pix: &mut Pixmap, sel: &IRect, show_handles: bool) 
 
     // Live dimension chip: inside the top-left corner, or just above it when
     // the selection is too small to hold it.
-    if sel.w >= 16 && sel.h >= 16 {
-        if let Some(mask) = text::rasterize_semibold(&format!("{} × {}", sel.w, sel.h), 12.0) {
-            let pad_x = 8.0;
-            let pad_y = 4.0;
+    if sel.w as f32 >= 16.0 * k && sel.h as f32 >= 16.0 * k {
+        if let Some(mask) =
+            text::rasterize_semibold(&format!("{} × {}", sel.w, sel.h), 12.0 * k)
+        {
+            let pad_x = 8.0 * k;
+            let pad_y = 4.0 * k;
             let cw = mask.width as f32 + pad_x * 2.0;
             let ch = mask.height as f32 + pad_y * 2.0;
-            let (mut cx, mut cy) = (fx + 8.0, fy + 8.0);
-            if sel.w < cw as i32 + 16 || sel.h < ch as i32 + 16 {
+            let (mut cx, mut cy) = (fx + 8.0 * k, fy + 8.0 * k);
+            if (sel.w as f32) < cw + 16.0 * k || (sel.h as f32) < ch + 16.0 * k {
                 cx = fx;
-                cy = fy - ch - 6.0;
-                if cy < 4.0 {
-                    cy = fy + 4.0;
+                cy = fy - ch - 6.0 * k;
+                if cy < 4.0 * k {
+                    cy = fy + 4.0 * k;
                 }
             }
-            cx = cx.clamp(4.0, (sw as f32 - cw - 4.0).max(4.0));
-            cy = cy.clamp(4.0, (sh as f32 - ch - 4.0).max(4.0));
-            fill_round_rect(pix, cx, cy + 1.0, cw, ch, 7.0, [0, 0, 0, 84]);
-            fill_round_rect(pix, cx, cy, cw, ch, 7.0, [20, 21, 27, 244]);
-            stroke_round_rect(pix, cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 6.5, 1.0, [255, 255, 255, 46]);
+            let m = 4.0 * k;
+            cx = cx.clamp(m, (sw as f32 - cw - m).max(m));
+            cy = cy.clamp(m, (sh as f32 - ch - m).max(m));
+            fill_round_rect(pix, cx, cy + k, cw, ch, 7.0 * k, [0, 0, 0, 84]);
+            fill_round_rect(pix, cx, cy, cw, ch, 7.0 * k, [20, 21, 27, 244]);
+            stroke_round_rect(
+                pix,
+                cx + 0.5 * k,
+                cy + 0.5 * k,
+                cw - k,
+                ch - k,
+                6.5 * k,
+                k,
+                [255, 255, 255, 46],
+            );
             blend_mask(
                 pix,
                 &mask,
@@ -1644,11 +1802,15 @@ pub fn draw_prop_bar(
             theme::TEXT_SECONDARY
         };
         let weight = if btn.selected { 600 } else { 400 };
-        if let Some(mask) = text::rasterize_cached_weight(btn.label, 12.0, weight) {
-            let tx = r.x + (r.w - mask.width) / 2;
-            let ty = (ry + (r.h as f32 - mask.height as f32) / 2.0).round() as i32;
-            blend_mask(pix, &mask, tx, ty, theme::with_alpha(color, a));
-        }
+        draw_ui_text_centered(
+            pix,
+            btn.label,
+            12.0,
+            weight,
+            r.x as f32 + r.w as f32 / 2.0,
+            ry + r.h as f32 / 2.0,
+            theme::with_alpha(color, a),
+        );
     }
 }
 
@@ -2015,7 +2177,8 @@ fn draw_icon(pix: &mut Pixmap, action: BtnAction, cx: f32, cy: f32, fg: [u8; 4],
             stroke_poly(pix, &[(cx, cy - 3.4), (cx, cy + 4.2)], false, 1.7, fg);
         }
         BtnAction::Tool(Tool::Number) => {
-            if let Some(path) = PathBuilder::from_circle(cx, cy, 7.8) {
+            let k = draw_scale();
+            if let Some(path) = PathBuilder::from_circle(cx * k, cy * k, 7.8 * k) {
                 stroke_round_poly(pix, &path, 1.6, fg);
             }
             stroke_poly(pix, &[(cx, cy - 4.4), (cx, cy + 4.4)], false, 1.7, fg);
@@ -2067,11 +2230,7 @@ fn draw_icon(pix: &mut Pixmap, action: BtnAction, cx: f32, cy: f32, fg: [u8; 4],
                     fg,
                 );
             }
-            if let Some(m) = text::rasterize_semibold("文", 9.6) {
-                let tx = (cx - m.width as f32 / 2.0).round() as i32;
-                let ty = (cy - m.height as f32 / 2.0).round() as i32;
-                blend_mask(pix, &m, tx, ty, fg);
-            }
+            draw_ui_text_centered(pix, "文", 9.6, 600, cx, cy, fg);
         }
         BtnAction::Record => {
             // outlined video camera body + lens wedge
@@ -2095,13 +2254,18 @@ fn draw_icon(pix: &mut Pixmap, action: BtnAction, cx: f32, cy: f32, fg: [u8; 4],
             if let Some(path) = rounded_rect_path(cx - 11.5, cy - 7.5, 23.0, 15.0, 4.0) {
                 stroke_round_poly(pix, &path, 1.5, fg);
             }
-            let mut mask = text::rasterize_cached_weight("GIF", 9.2, 600);
-            if mask.as_ref().map(|m| m.width > 19).unwrap_or(false) {
-                mask = text::rasterize_cached_weight("GIF", 8.4, 600);
+            let k = draw_scale();
+            let mut mask = text::rasterize_cached_weight("GIF", 9.2 * k, 600);
+            if mask
+                .as_ref()
+                .map(|m| m.width as f32 > 19.0 * k)
+                .unwrap_or(false)
+            {
+                mask = text::rasterize_cached_weight("GIF", 8.4 * k, 600);
             }
             if let Some(m) = mask {
-                let tx = (cx - m.width as f32 / 2.0).round() as i32;
-                let ty = (cy - m.height as f32 / 2.0).round() as i32;
+                let tx = (cx * k - m.width as f32 / 2.0).round() as i32;
+                let ty = (cy * k - m.height as f32 / 2.0).round() as i32;
                 blend_mask(pix, &m, tx, ty, fg);
             }
         }
@@ -2109,7 +2273,7 @@ fn draw_icon(pix: &mut Pixmap, action: BtnAction, cx: f32, cy: f32, fg: [u8; 4],
             // Classic upright thumbtack: domed head, narrow neck, wide flange,
             // needle pointing straight down. Reads as a pushpin at toolbar size
             // (the old funnel-like silhouette was easily mistaken for a filter).
-            let k = 0.93_f32;
+            let k = 0.93_f32 * draw_scale();
             let pt = |x: f32, y: f32| -> (f32, f32) { (cx + x * k, cy + y * k) };
             let mv = |pb: &mut PathBuilder, x: f32, y: f32| {
                 let (a, b) = pt(x, y);
@@ -2191,10 +2355,10 @@ fn draw_icon(pix: &mut Pixmap, action: BtnAction, cx: f32, cy: f32, fg: [u8; 4],
 
 fn stroke_dashed(pix: &mut Pixmap, path: &Path, width: f32, rgba: Rgba, dash: &[f32]) {
     let stroke = Stroke {
-        width,
+        width: sc(width),
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
-        dash: StrokeDash::new(dash.to_vec(), 0.0),
+        dash: StrokeDash::new(dash.iter().map(|d| sc(*d)).collect(), 0.0),
         ..Stroke::default()
     };
     pix.stroke_path(path, &solid(rgba), &stroke, Transform::identity(), None);
@@ -2202,7 +2366,8 @@ fn stroke_dashed(pix: &mut Pixmap, path: &Path, width: f32, rgba: Rgba, dash: &[
 
 fn draw_history_icon(pix: &mut Pixmap, cx: f32, cy: f32, fg: [u8; 4], mirror: bool) {
     let sx = if mirror { -1.0 } else { 1.0 };
-    let p = |x: f32, y: f32| (cx + x * sx, cy + y);
+    let k = draw_scale();
+    let p = |x: f32, y: f32| (cx + x * sx * k, cy + y * k);
     // arc
     let mut pb = PathBuilder::new();
     let a = p(5.5, 4.5);
@@ -2729,6 +2894,38 @@ mod tests {
     }
 
     #[test]
+    fn draw_scale_maps_logical_ui_to_physical_pixels() {
+        assert_eq!(draw_scale(), 1.0);
+        let mut pix = Pixmap::new(64, 64).unwrap();
+        pix.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        with_draw_scale(2.0, || {
+            assert_eq!(draw_scale(), 2.0);
+            fill_rect(&mut pix, 10.0, 10.0, 6.0, 4.0, [255, 255, 255, 255]);
+        });
+        assert_eq!(draw_scale(), 1.0, "scale restored after the guard");
+        let at = |x: usize, y: usize| pix.data()[(y * 64 + x) * 4] > 128;
+        // Logical (10,10)-(16,14) lands at physical (20,20)-(32,28).
+        assert!(at(20, 20) && at(31, 27), "inside the scaled rect");
+        assert!(!at(18, 20) && !at(20, 18), "outside left / top");
+        assert!(!at(32, 27) && !at(20, 28), "outside right / bottom");
+        assert!(!at(12, 12), "logical coordinates must not paint at 1x");
+
+        // Stroke width and radius scale too: a 1px logical frame becomes 2px.
+        let mut frame = Pixmap::new(64, 64).unwrap();
+        frame.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        with_draw_scale(2.0, || {
+            stroke_round_rect(&mut frame, 10.0, 10.0, 20.0, 20.0, 0.0, 1.0, [255, 255, 255, 255]);
+        });
+        let at2 = |x: usize, y: usize| frame.data()[(y * 64 + x) * 4] > 100;
+        // Left frame edge: logical x=10 -> physical x=20, stroke 2px wide,
+        // so exactly two physical columns light up on this row (not one).
+        let cols = (16..28).filter(|&x| at2(x, 40)).count();
+        assert_eq!(cols, 2, "1px logical stroke must become 2px physical");
+        assert!(at2(19, 40) && at2(20, 40), "frame edge sits at physical x=19..20");
+        assert!(!at2(16, 40) && !at2(24, 40), "no 1x-sized stroke bleed");
+    }
+
+    #[test]
     fn toolbar_is_right_aligned_with_selection() {
         let (sw, sh) = (1024, 600);
         let tb0 = layout_toolbar(&IRect::new(200, 100, 400, 300), sw, sh);
@@ -2744,7 +2941,7 @@ mod tests {
             assert_eq!(tb.pill.x + tb.pill.w, sel.x + sel.w, "right edge for {sel:?}");
             assert_ne!(
                 tb.pill.x,
-                sel.center_x() - pill_w / 2,
+                sel.x + sel.w / 2 - pill_w / 2,
                 "toolbar should not be centred for {sel:?}"
             );
         }
