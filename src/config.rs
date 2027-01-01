@@ -30,6 +30,13 @@ pub struct Config {
     pub record_format: String,
     /// Frame rate used for GIF recordings (5-30, default 10).
     pub record_gif_fps: u32,
+    /// Alignment guides + magnifier visibility while capturing: "alt"
+    /// (default, hold Alt), "always", or "off".
+    pub guides: String,
+    /// Magnifier zoom factor, screen pixels per sampled pixel (4-20, default 11).
+    pub magnifier_zoom: u32,
+    /// Show the rule-of-thirds grid inside the selection while guides are on.
+    pub guides_thirds: bool,
 }
 
 impl Default for Config {
@@ -45,6 +52,9 @@ impl Default for Config {
             record_qp: 10,
             record_format: "mp4".to_string(),
             record_gif_fps: 10,
+            guides: "alt".to_string(),
+            magnifier_zoom: 11,
+            guides_thirds: false,
         }
     }
 }
@@ -72,6 +82,14 @@ pub fn parse(text: &str) -> Config {
             };
             if !(5..=30).contains(&c.record_gif_fps) {
                 c.record_gif_fps = 10;
+            }
+            c.guides = match c.guides.trim().to_ascii_lowercase().as_str() {
+                "always" | "on" => "always".to_string(),
+                "off" | "none" | "never" => "off".to_string(),
+                _ => "alt".to_string(),
+            };
+            if !(4..=20).contains(&c.magnifier_zoom) {
+                c.magnifier_zoom = 11;
             }
             c
         })
@@ -220,6 +238,24 @@ mod tests {
         assert_eq!(parse(r#"{ "record_gif_fps": 31 }"#).record_gif_fps, 10);
         assert_eq!(parse(r#"{ "record_gif_fps": 4 }"#).record_gif_fps, 10);
         assert_eq!(parse(r#"{ "record_gif_fps": 0 }"#).record_gif_fps, 10);
+    }
+
+    #[test]
+    fn guides_and_magnifier_are_normalised() {
+        let d = Config::default();
+        assert_eq!(d.guides, "alt");
+        assert_eq!(d.magnifier_zoom, 11);
+        assert!(!d.guides_thirds);
+        assert_eq!(parse("{}").guides, "alt");
+        assert_eq!(parse(r#"{ "guides": "ALWAYS" }"#).guides, "always");
+        assert_eq!(parse(r#"{ "guides": "on" }"#).guides, "always");
+        assert_eq!(parse(r#"{ "guides": "off" }"#).guides, "off");
+        assert_eq!(parse(r#"{ "guides": "nonsense" }"#).guides, "alt");
+        assert_eq!(parse(r#"{ "magnifier_zoom": 4 }"#).magnifier_zoom, 4);
+        assert_eq!(parse(r#"{ "magnifier_zoom": 20 }"#).magnifier_zoom, 20);
+        assert_eq!(parse(r#"{ "magnifier_zoom": 3 }"#).magnifier_zoom, 11);
+        assert_eq!(parse(r#"{ "magnifier_zoom": 21 }"#).magnifier_zoom, 11);
+        assert!(parse(r#"{ "guides_thirds": true }"#).guides_thirds);
     }
 
     #[test]

@@ -33,6 +33,17 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    keybd_event, MapVirtualKeyW, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+};
+
+/// Extra `keybd_event` flags: arrow keys / Insert..Delete are extended keys.
+fn key_ext(vk: u8) -> u32 {
+    match vk {
+        0x21..=0x28 | 0x2D | 0x2E | 0x90 | 0x91 | 0xA3 | 0xA5 => KEYEVENTF_EXTENDEDKEY,
+        _ => 0,
+    }
+}
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const MK_LBUTTON: usize = 0x0001;
@@ -204,6 +215,11 @@ fn main() {
             eprintln!("overlay window not found");
             std::process::exit(1);
         }
+        // Make sure the overlay owns the foreground so real key events
+        // (keybd_event in press/hold/combo) reach it.
+        SetForegroundWindow(h);
+        sleep(Duration::from_millis(150));
+
         let (x0, y0, x1, y1) = sel;
         if skip_drag {
             println!("nodrag: staying in select stage");
@@ -302,6 +318,78 @@ fn main() {
                     let (x, y) = parse_pair(arg.unwrap());
                     PostMessageW(h, WM_MOUSEMOVE, 0, lp(x, y));
                     sleep(Duration::from_millis(60));
+                }
+                "syskey" => {
+                    // Post WM_SYSKEYDOWN directly (Alt-held keys such as Alt+C).
+                    let vk: u16 = arg.unwrap().parse().unwrap();
+                    PostMessageW(h, WM_SYSKEYDOWN, vk as usize, 0);
+                    sleep(Duration::from_millis(160));
+                    println!("syskey {vk}");
+                }
+                "wheel" => {
+                    // wheel:x,y,delta  (delta in multiples of 120, e.g. 120 / -120)
+                    let v: Vec<i32> = arg
+                        .unwrap()
+                        .split(',')
+                        .map(|p| p.parse().expect("wheel x,y,delta"))
+                        .collect();
+                    assert_eq!(v.len(), 3, "wheel needs x,y,delta");
+                    let wparam = ((v[2] as i16 as u16) as usize) << 16;
+                    PostMessageW(h, WM_MOUSEWHEEL, wparam, lp(v[0], v[1]));
+                    sleep(Duration::from_millis(120));
+                }
+                "press" | "hold" | "release" => {
+                    // Real key events (keybd_event) so modifier state like
+                    // Shift / Alt / Ctrl is visible to GetKeyState.
+                    let vk: u8 = arg.unwrap().parse().unwrap();
+                    let scan = MapVirtualKeyW(vk as u32, 0) as u8;
+                    let ext = key_ext(vk);
+                    match name {
+                        "press" => {
+                            keybd_event(vk, scan, ext, 0);
+                            sleep(Duration::from_millis(60));
+                            keybd_event(vk, scan, ext | KEYEVENTF_KEYUP, 0);
+                            sleep(Duration::from_millis(120));
+                        }
+                        "hold" => {
+                            keybd_event(vk, scan, ext, 0);
+                            sleep(Duration::from_millis(80));
+                        }
+                        _ => {
+                            keybd_event(vk, scan, ext | KEYEVENTF_KEYUP, 0);
+                            sleep(Duration::from_millis(80));
+                        }
+                    }
+                    println!("{name} vk {vk}");
+                }
+                "combo" => {
+                    // combo:mod,vk — hold mod, press vk, release mod.
+                    let parts: Vec<u8> = arg
+                        .unwrap()
+                        .split(',')
+                        .map(|p| p.parse().expect("combo mod,vk"))
+                        .collect();
+                    assert_eq!(parts.len(), 2, "combo needs mod,vk");
+                    let scan = |k: u8| MapVirtualKeyW(k as u32, 0) as u8;
+                    keybd_event(parts[0], scan(parts[0]), key_ext(parts[0]), 0);
+                    sleep(Duration::from_millis(60));
+                    keybd_event(parts[1], scan(parts[1]), key_ext(parts[1]), 0);
+                    sleep(Duration::from_millis(60));
+                    keybd_event(
+                        parts[1],
+                        scan(parts[1]),
+                        key_ext(parts[1]) | KEYEVENTF_KEYUP,
+                        0,
+                    );
+                    sleep(Duration::from_millis(60));
+                    keybd_event(
+                        parts[0],
+                        scan(parts[0]),
+                        key_ext(parts[0]) | KEYEVENTF_KEYUP,
+                        0,
+                    );
+                    sleep(Duration::from_millis(150));
+                    println!("combo {:?}", parts);
                 }
                 "cursor" => {
                     // Ask the overlay to re-run its WM_SETCURSOR handler for

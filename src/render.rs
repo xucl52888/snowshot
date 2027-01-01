@@ -1261,6 +1261,331 @@ pub fn draw_selection_chrome(pix: &mut Pixmap, sel: &IRect, show_handles: bool) 
 }
 
 // ---------------------------------------------------------------------------
+// Guides + magnifier / colour picker (hold Alt while capturing)
+// ---------------------------------------------------------------------------
+
+/// Colour readout formats cycled with Shift while the magnifier is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorFormat {
+    Rgb,
+    Hex,
+    Hsl,
+    Hsv,
+}
+
+impl ColorFormat {
+    pub fn next(self) -> Self {
+        match self {
+            ColorFormat::Rgb => ColorFormat::Hex,
+            ColorFormat::Hex => ColorFormat::Hsl,
+            ColorFormat::Hsl => ColorFormat::Hsv,
+            ColorFormat::Hsv => ColorFormat::Rgb,
+        }
+    }
+
+    /// Human-readable value, e.g. `#2F7BFF`, `rgb(47, 123, 255)`.
+    pub fn format(self, rgb: [u8; 3]) -> String {
+        match self {
+            ColorFormat::Hex => format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+            ColorFormat::Rgb => format!("rgb({}, {}, {})", rgb[0], rgb[1], rgb[2]),
+            ColorFormat::Hsl => {
+                let (h, s, l) = rgb_to_hsl(rgb);
+                format!("hsl({h}, {s}%, {l}%)")
+            }
+            ColorFormat::Hsv => {
+                let (h, s, v) = rgb_to_hsv(rgb);
+                format!("hsv({h}, {s}%, {v}%)")
+            }
+        }
+    }
+}
+
+fn rgb_to_hsl(rgb: [u8; 3]) -> (i32, i32, i32) {
+    let (r, g, b) = (rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d <= f32::EPSILON {
+        return (0, 0, (l * 100.0).round() as i32);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    (h.round() as i32 % 360, (s * 100.0).round() as i32, (l * 100.0).round() as i32)
+}
+
+fn rgb_to_hsv(rgb: [u8; 3]) -> (i32, i32, i32) {
+    let (r, g, b) = (rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let s = if max <= f32::EPSILON { 0.0 } else { d / max };
+    let h = if d <= f32::EPSILON {
+        0.0
+    } else if max == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    (h.round() as i32 % 360, (s * 100.0).round() as i32, (max * 100.0).round() as i32)
+}
+
+/// Whether guides + magnifier are visible for the configured `mode`
+/// ("alt" / "always" / "off") given the current Alt key state.
+pub fn guides_active(mode: &str, alt_down: bool) -> bool {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "always" => true,
+        "off" | "none" | "never" => false,
+        _ => alt_down,
+    }
+}
+
+/// Alignment guides drawn over the frozen frame: cursor crosshair, selection
+/// centre lines, edge extension lines and an optional rule-of-thirds grid.
+/// All coordinates are physical pixels; `k` scales line thickness.
+pub fn draw_guides(pix: &mut Pixmap, cursor: (i32, i32), sel: Option<IRect>, thirds: bool, k: f32) {
+    let sw = pix.width() as f32;
+    let sh = pix.height() as f32;
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+    let t = k.round().max(1.0);
+    let cx = cursor.0.clamp(0, sw as i32 - 1) as f32;
+    let cy = cursor.1.clamp(0, sh as i32 - 1) as f32;
+    // Snap lines to physical pixels so 1px guides stay crisp (no half-pixel AA).
+    let vline = |pix: &mut Pixmap, x: f32, y0: f32, len: f32, rgba: [u8; 4]| {
+        fill_rect(pix, (x - t / 2.0).round(), y0, t, len, rgba);
+    };
+    let hline = |pix: &mut Pixmap, y: f32, x0: f32, len: f32, rgba: [u8; 4]| {
+        fill_rect(pix, x0, (y - t / 2.0).round(), len, t, rgba);
+    };
+
+    // Cursor crosshair.
+    let cursor_col = theme::with_alpha(theme::ACCENT, 0.46);
+    vline(pix, cx, 0.0, sh, cursor_col);
+    hline(pix, cy, 0.0, sw, cursor_col);
+
+    if let Some(s) = sel {
+        let sx = s.x as f32;
+        let sy = s.y as f32;
+        let sr = s.right() as f32;
+        let sb = s.bottom() as f32;
+        // Selection edges extended to the screen borders.
+        let ext = theme::with_alpha(theme::ACCENT, 0.30);
+        hline(pix, sy, 0.0, sw, ext);
+        hline(pix, sb, 0.0, sw, ext);
+        vline(pix, sx, 0.0, sh, ext);
+        vline(pix, sr, 0.0, sh, ext);
+        // Centre lines inside the selection.
+        let centre = theme::with_alpha(theme::WARNING, 0.60);
+        vline(pix, sx + s.w as f32 / 2.0, sy, s.h as f32, centre);
+        hline(pix, sy + s.h as f32 / 2.0, sx, s.w as f32, centre);
+        // Optional rule-of-thirds grid.
+        if thirds {
+            let col = [255, 255, 255, 86];
+            for i in 1..=2 {
+                vline(pix, sx + s.w as f32 * i as f32 / 3.0, sy, s.h as f32, col);
+                hline(pix, sy + s.h as f32 * i as f32 / 3.0, sx, s.w as f32, col);
+            }
+        }
+    }
+}
+
+/// Screen magnifier + colour readout beside the cursor, sampled from the
+/// frozen desktop (`base`). `zoom` = screen pixels per sampled pixel (4-20).
+/// The panel is placed to the right/below the cursor and flips near edges.
+pub fn draw_magnifier(
+    pix: &mut Pixmap,
+    base: &Pixmap,
+    cursor: (i32, i32),
+    origin: (i32, i32),
+    zoom: u32,
+    fmt: ColorFormat,
+    k: f32,
+) {
+    const SAMPLE: i32 = 13;
+    let zoom = zoom.clamp(4, 20) as f32;
+    let cell = zoom * k;
+    let grid = cell * SAMPLE as f32;
+    let pad = 8.0 * k;
+    let sw = pix.width() as f32;
+    let sh = pix.height() as f32;
+    let bw = base.width() as i32;
+    let bh = base.height() as i32;
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    let sx = cursor.0.clamp(0, bw - 1);
+    let sy = cursor.1.clamp(0, bh - 1);
+    let bd = base.data();
+    let read = |x: i32, y: i32| -> [u8; 3] {
+        if x < 0 || y < 0 || x >= bw || y >= bh {
+            return [26, 27, 31];
+        }
+        let i = ((y * bw + x) * 4) as usize;
+        [bd[i], bd[i + 1], bd[i + 2]]
+    };
+    let color = read(sx, sy);
+    let color_text = fmt.format(color);
+    let coord_text = format!("X {}  Y {}", origin.0 + cursor.0, origin.1 + cursor.1);
+    let hint_text = "C 复制色值 · Shift 切换格式 · Alt+C 复制坐标";
+
+    let m_color = text::rasterize(&color_text, 13.0 * k, 600);
+    let m_coord = text::rasterize(&coord_text, 11.0 * k, 400);
+    let m_hint = text::rasterize(hint_text, 10.5 * k, 400);
+
+    let chip = 15.0 * k;
+    let gap = 6.0 * k;
+    let row1_h = m_color
+        .as_ref()
+        .map(|m| m.height as f32)
+        .unwrap_or(16.0 * k)
+        .max(chip);
+    let row2_h = m_coord.as_ref().map(|m| m.height as f32).unwrap_or(14.0 * k);
+    let row3_h = m_hint.as_ref().map(|m| m.height as f32).unwrap_or(13.0 * k);
+    let info_w = [
+        chip + gap + m_color.as_ref().map(|m| m.width as f32).unwrap_or(60.0 * k),
+        m_coord.as_ref().map(|m| m.width as f32).unwrap_or(0.0),
+        m_hint.as_ref().map(|m| m.width as f32).unwrap_or(0.0),
+    ]
+    .into_iter()
+    .fold(0.0_f32, f32::max);
+
+    let content_w = grid.max(info_w);
+    let w = content_w + pad * 2.0;
+    let h = pad + grid + 9.0 * k + row1_h + 5.0 * k + row2_h + 5.0 * k + row3_h + pad;
+
+    // Place beside the cursor, flipping left/up when the panel would overflow.
+    let off = 18.0 * k;
+    let mut x = cursor.0 as f32 + off;
+    let mut y = cursor.1 as f32 + off;
+    if x + w > sw - 6.0 * k {
+        x = cursor.0 as f32 - off - w;
+    }
+    if y + h > sh - 6.0 * k {
+        y = cursor.1 as f32 - off - h;
+    }
+    x = x.clamp(6.0 * k, (sw - w - 6.0 * k).max(6.0 * k));
+    y = y.clamp(6.0 * k, (sh - h - 6.0 * k).max(6.0 * k));
+
+    draw_panel(pix, x, y, w, h, theme::RADIUS_PANEL * k, 1.0);
+
+    let gx = x + (w - grid) / 2.0;
+    let gy = y + pad;
+    // Sampled pixels.
+    for row in 0..SAMPLE {
+        for col in 0..SAMPLE {
+            let c = read(sx + col - SAMPLE / 2, sy + row - SAMPLE / 2);
+            fill_rect(
+                pix,
+                gx + col as f32 * cell,
+                gy + row as f32 * cell,
+                cell + 0.3,
+                cell + 0.3,
+                [c[0], c[1], c[2], 255],
+            );
+        }
+    }
+    // Pixel grid lines (skipped when cells are tiny).
+    if cell >= 5.0 * k {
+        let line = [255, 255, 255, 26];
+        let lt = k.max(1.0);
+        for i in 0..=SAMPLE {
+            let px = gx + i as f32 * cell - lt / 2.0;
+            fill_rect(pix, px, gy, lt, grid, line);
+            let py = gy + i as f32 * cell - lt / 2.0;
+            fill_rect(pix, gx, py, grid, lt, line);
+        }
+    }
+    // Centre pixel marker.
+    let ccx = gx + (SAMPLE / 2) as f32 * cell;
+    let ccy = gy + (SAMPLE / 2) as f32 * cell;
+    stroke_round_rect(
+        pix,
+        ccx - 1.0 * k,
+        ccy - 1.0 * k,
+        cell + 2.0 * k,
+        cell + 2.0 * k,
+        2.0 * k,
+        2.6 * k,
+        [0, 0, 0, 160],
+    );
+    stroke_round_rect(
+        pix,
+        ccx - 0.5 * k,
+        ccy - 0.5 * k,
+        cell + k,
+        cell + k,
+        1.6 * k,
+        1.6 * k,
+        theme::ACCENT_BRIGHT,
+    );
+    stroke_round_rect(
+        pix,
+        gx - 0.5 * k,
+        gy - 0.5 * k,
+        grid + k,
+        grid + k,
+        3.0 * k,
+        k.max(1.0),
+        theme::EDGE_BORDER,
+    );
+
+    // Info block, aligned with the grid block.
+    let ix = x + (w - content_w) / 2.0;
+    let mut iy = gy + grid + 9.0 * k;
+    // Colour chip + value.
+    let chip_y = iy + (row1_h - chip) / 2.0;
+    fill_round_rect(pix, ix, chip_y, chip, chip, 3.5 * k, [0, 0, 0, 120]);
+    fill_round_rect(
+        pix,
+        ix + k,
+        chip_y + k,
+        chip - 2.0 * k,
+        chip - 2.0 * k,
+        2.8 * k,
+        [color[0], color[1], color[2], 255],
+    );
+    stroke_round_rect(
+        pix,
+        ix + k * 0.75,
+        chip_y + k * 0.75,
+        chip - 1.5 * k,
+        chip - 1.5 * k,
+        3.0 * k,
+        1.0 * k,
+        [255, 255, 255, 70],
+    );
+    if let Some(m) = &m_color {
+        blend_mask(
+            pix,
+            m,
+            (ix + chip + gap).round() as i32,
+            (iy + (row1_h - m.height as f32) / 2.0).round() as i32,
+            theme::TEXT_PRIMARY,
+        );
+    }
+    iy += row1_h + 5.0 * k;
+    if let Some(m) = &m_coord {
+        blend_mask(pix, m, ix.round() as i32, iy.round() as i32, theme::TEXT_SECONDARY);
+    }
+    iy += row2_h + 5.0 * k;
+    if let Some(m) = &m_hint {
+        blend_mask(pix, m, ix.round() as i32, iy.round() as i32, theme::TEXT_MUTED);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Toolbar
 // ---------------------------------------------------------------------------
 
@@ -2923,6 +3248,86 @@ mod tests {
         assert_eq!(cols, 2, "1px logical stroke must become 2px physical");
         assert!(at2(19, 40) && at2(20, 40), "frame edge sits at physical x=19..20");
         assert!(!at2(16, 40) && !at2(24, 40), "no 1x-sized stroke bleed");
+    }
+
+    #[test]
+    fn color_formats_cycle_and_match_reference_values() {
+        let c = [47, 123, 255];
+        assert_eq!(ColorFormat::Hex.format(c), "#2F7BFF");
+        assert_eq!(ColorFormat::Rgb.format(c), "rgb(47, 123, 255)");
+        assert_eq!(ColorFormat::Hsl.format(c), "hsl(218, 100%, 59%)");
+        assert_eq!(ColorFormat::Hsv.format(c), "hsv(218, 82%, 100%)");
+        // Black / white / grey degenerate cases must not divide by zero.
+        assert_eq!(ColorFormat::Hsl.format([0, 0, 0]), "hsl(0, 0%, 0%)");
+        assert_eq!(ColorFormat::Hsv.format([255, 255, 255]), "hsv(0, 0%, 100%)");
+        assert_eq!(ColorFormat::Hsl.format([128, 128, 128]), "hsl(0, 0%, 50%)");
+        // Red and green hues.
+        assert_eq!(ColorFormat::Hsl.format([255, 0, 0]), "hsl(0, 100%, 50%)");
+        assert_eq!(ColorFormat::Hsv.format([0, 255, 0]), "hsv(120, 100%, 100%)");
+        let mut f = ColorFormat::Rgb;
+        f = f.next();
+        assert_eq!(f, ColorFormat::Hex);
+        assert_eq!(f.next().next().next(), ColorFormat::Rgb);
+    }
+
+    #[test]
+    fn guides_mode_follows_alt_or_override() {
+        assert!(!guides_active("alt", false));
+        assert!(guides_active("alt", true));
+        assert!(guides_active("always", false));
+        assert!(guides_active("ALWAYS", false));
+        assert!(!guides_active("off", true));
+        assert!(!guides_active("none", true));
+    }
+
+    #[test]
+    fn guides_and_magnifier_render_cleanly() {
+        // 96x96 base gradient with a bright centre pixel.
+        let mut rgr = Vec::new();
+        let (bw, bh) = (96u32, 96u32);
+        for y in 0..bh {
+            for x in 0..bw {
+                if x == 40 && y == 40 {
+                    rgr.extend_from_slice(&[10, 132, 255, 255]);
+                } else {
+                    rgr.extend_from_slice(&[(x * 2) as u8, (y * 2) as u8, 80, 255]);
+                }
+            }
+        }
+        let base = pixmap_from_rgba(&rgr, bw, bh).unwrap();
+        let mut pix = base.clone();
+        draw_guides(&mut pix, (40, 40), Some(IRect::new(20, 20, 60, 50)), true, 1.0);
+        // Cursor crosshair paints the accent over the pixel in its column.
+        let i = ((5 * 96 + 40) * 4) as usize;
+        assert!(pix.data()[i + 2] > 140, "cursor vertical line drawn in accent");
+        // Selection edge extension line at y = 20 outside the selection.
+        let j = ((20 * 96 + 4) * 4) as usize;
+        assert!(pix.data()[j + 2] as i32 > 90, "selection extension guide drawn");
+
+        let mut pix2 = Pixmap::new(520, 360).unwrap();
+        pix2.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        draw_magnifier(
+            &mut pix2,
+            &base,
+            (40, 40),
+            (100, 50),
+            8,
+            ColorFormat::Hex,
+            1.0,
+        );
+        // The panel is painted beside the cursor; the centre sample colour
+        // (accent blue) shows up inside the loupe grid as exact blue pixels.
+        let mut blue_hits = 0;
+        for px in pix2.data().chunks_exact(4) {
+            if px[0] == 10 && px[1] == 132 && px[2] == 255 {
+                blue_hits += 1;
+            }
+        }
+        assert!(blue_hits >= 4, "magnifier shows the sampled blue pixel ({blue_hits})");
+        // Never panics when the cursor sits in the corner (panel flips).
+        let mut pix3 = Pixmap::new(900, 700).unwrap();
+        pix3.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 255));
+        draw_magnifier(&mut pix3, &base, (95, 95), (0, 0), 20, ColorFormat::Rgb, 2.0);
     }
 
     #[test]

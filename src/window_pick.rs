@@ -9,9 +9,12 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -148,6 +151,26 @@ pub fn window_at(px: i32, py: i32, ox: i32, oy: i32, sw: i32, sh: i32) -> Option
     pick_hover(&candidates, lx, ly)
 }
 
+/// Physical screen rectangle of the monitor containing (or nearest to) the
+/// screen-space point `(px, py)`. Used by Ctrl+A "select current screen".
+pub fn monitor_rect_at(px: i32, py: i32) -> Option<IRect> {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return None;
+        }
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return None;
+        }
+        let rc = mi.rcMonitor;
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        (w > 0 && h > 0).then(|| IRect::new(rc.left, rc.top, w, h))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +196,16 @@ mod tests {
         assert_eq!(client_rect(0, 0, 90, 300, 100, 100, 1000, 800), None);
         assert_eq!(client_rect(200, 200, 205, 400, 100, 100, 1000, 800), None);
         assert_eq!(client_rect(5000, 5000, 5200, 5200, 100, 100, 1000, 800), None);
+    }
+
+    #[test]
+    fn monitor_rect_is_a_sane_screen_rectangle() {
+        // The runner always has a primary display; if the API fails we accept
+        // None, but any returned rect must be a positive, on-screen rectangle.
+        if let Some(m) = monitor_rect_at(0, 0) {
+            assert!(m.w >= 640 && m.h >= 480, "monitor {m:?} too small");
+            assert!(m.x <= 0 && m.y <= 0, "primary monitor should include origin");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::Ime::ImmGetVirtualKey;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -157,6 +158,17 @@ struct Session {
     press_window: Option<IRect>,
     /// Hover preview of the last rendered frame (stage key / full-present).
     prev_hover: Option<IRect>,
+    /// Latest mouse position in overlay-client physical pixels.
+    cursor: (i32, i32),
+    /// Alt (or AltGr) currently held: drives guides + magnifier in "alt" mode.
+    alt_down: bool,
+    /// Colour readout format, cycled with Shift while the magnifier is open.
+    color_fmt: render::ColorFormat,
+    /// Selection that existed before an outside click started a rubber band; a
+    /// plain click (no drag) grows that selection to include the clicked point.
+    expand_from: Option<IRect>,
+    /// Guides/magnifier were drawn in the previous frame (forces a full rebuild).
+    prev_guides_on: bool,
     tool: Tool,
     color_idx: usize,
     stroke: f32,
@@ -272,14 +284,20 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
     }
     let ui_scale = detect_ui_scale(hwnd);
     render::set_ui_scale(ui_scale);
-    // Highlight the window already under the cursor when the overlay opens;
-    // the user does not have to move the mouse first.
-    let hover0 = unsafe {
+    // Highlight the window / cursor already under the pointer when the overlay
+    // opens; the user does not have to move the mouse first.
+    let (hover0, cursor0) = unsafe {
         let mut pt: POINT = zeroed();
         if GetCursorPos(&mut pt) != 0 {
-            crate::window_pick::window_at(pt.x, pt.y, ox, oy, sw, sh)
+            (
+                crate::window_pick::window_at(pt.x, pt.y, ox, oy, sw, sh),
+                (
+                    (pt.x - ox).clamp(0, (sw - 1).max(0)),
+                    (pt.y - oy).clamp(0, (sh - 1).max(0)),
+                ),
+            )
         } else {
-            None
+            (None, (sw / 2, sh / 2))
         }
     };
 
@@ -301,6 +319,11 @@ pub fn open(base: Pixmap, ox: i32, oy: i32) -> Result<(), String> {
         hover_rect: hover0,
         press_window: None,
         prev_hover: None,
+        cursor: cursor0,
+        alt_down: false,
+        color_fmt: render::ColorFormat::Rgb,
+        expand_from: None,
+        prev_guides_on: false,
         tool: Tool::Select,
         color_idx: DEFAULT_COLOR_INDEX,
         stroke: DEFAULT_STROKE_WIDTH,
@@ -435,6 +458,20 @@ impl Session {
         let x1 = ((r.x + r.w) as f32 * k).round() as i32;
         let y1 = ((r.y + r.h) as f32 * k).round() as i32;
         IRect::new(x, y, (x1 - x).max(0), (y1 - y).max(0))
+    }
+
+    /// Alt (or AltGr) is held right now (tracked via key messages + key state).
+    fn alt_held(&self) -> bool {
+        self.alt_down || key_down(VK_MENU) || key_down(VK_LMENU) || key_down(VK_RMENU)
+    }
+
+    /// Guides + magnifier are visible right now (config mode, Alt state, and no
+    /// drag / text edit in progress).
+    fn guides_active(&self) -> bool {
+        if self.drag.is_some() || self.edit.is_some() {
+            return false;
+        }
+        render::guides_active(&config_or_default().guides, self.alt_held())
     }
 
     fn current_style(&self) -> ShapeStyle {
@@ -577,6 +614,12 @@ fn redraw(s: &mut Session) {
     } else {
         None
     };
+    let guides_on = s.guides_active();
+    if guides_on || s.prev_guides_on {
+        // Guides span the whole frame and the loupe follows the cursor: rebuild
+        // the stage from cache and present the full frame while they are visible.
+        s.full_present = true;
+    }
     let key = stage_key(s, show_handles);
     let stage_changed = s.full_present || s.stage_key != Some(key);
     let k = s.ui_scale;
@@ -617,6 +660,17 @@ fn redraw(s: &mut Session) {
                 &expand_rect(r, scale_margin(24, k), s.sw, s.sh),
             );
         }
+    }
+
+    // Alignment guides sit above the stage but under the toolbar / panels.
+    if guides_on {
+        render::draw_guides(
+            &mut s.frame,
+            s.cursor,
+            s.sel,
+            config_or_default().guides_thirds,
+            k,
+        );
     }
 
     // ---- UI layer: toolbar, secondary bubble, hint ----
@@ -730,6 +784,20 @@ fn redraw(s: &mut Session) {
         None
     };
 
+    // Magnifier + colour readout floats above everything, next to the cursor.
+    if guides_on {
+        let cfg = config_or_default();
+        render::draw_magnifier(
+            &mut s.frame,
+            &s.base,
+            s.cursor,
+            (s.ox, s.oy),
+            cfg.magnifier_zoom,
+            s.color_fmt,
+            k,
+        );
+    }
+
     // ---- Dirty-rect present (all rectangles physical) ----
     let cur_tb = s.toolbar.as_ref().map(|tb| s.to_physical_rect(tb.pill));
     let cur_style = s.style_bar.as_ref().map(|b| s.to_physical_rect(b.bar));
@@ -780,6 +848,7 @@ fn redraw(s: &mut Session) {
 
     s.prev_sel = s.sel;
     s.prev_hover = preview_hover;
+    s.prev_guides_on = guides_on;
     s.prev_tb = cur_tb;
     s.prev_style = cur_style;
     s.prev_prop = cur_prop;
@@ -1384,6 +1453,9 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
         return;
     }
 
+    s.cursor = (x.clamp(0, (s.sw - 1).max(0)), y.clamp(0, (s.sh - 1).max(0)));
+    s.expand_from = None;
+
     // UI widgets live in logical coordinates; the mouse is in physical pixels.
     let (lx, ly) = s.to_logical_pt(x, y);
 
@@ -1450,6 +1522,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
             // up); dragging past a small threshold turns into a free selection.
             s.press_window = s.hover_rect;
             s.hover_rect = None;
+            s.expand_from = None;
             s.sel = Some(IRect::new(px, py, 0, 0));
             s.drag = Some(Drag::NewSel { start: (px, py) });
             s.hover_btn = None;
@@ -1499,11 +1572,14 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
                         SetCapture(s.hwnd);
                     }
                 } else {
-                    // Dragging outside the selection starts a brand new one.
+                    // Dragging outside the selection starts a brand new one; a
+                    // plain click (no drag) instead grows the selection to the
+                    // clicked point. Annotations are only discarded once a drag
+                    // actually passes the tolerance (see on_mouse_move).
                     let (px, py) = clamp_pt(x, y, s.sw, s.sh);
+                    s.expand_from = Some(sel);
                     s.sel = Some(IRect::new(px, py, 0, 0));
                     s.stage = Stage::Select;
-                    s.store.clear();
                     s.current = None;
                     s.live_shapes = None;
                     s.toolbar = None;
@@ -1550,6 +1626,7 @@ fn on_lbutton_down(s: &mut Session, x: i32, y: i32) {
 }
 
 fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
+    s.cursor = (x.clamp(0, (s.sw - 1).max(0)), y.clamp(0, (s.sh - 1).max(0)));
     // Hover highlight when idle over the style bar / property bar / toolbar.
     if s.stage == Stage::Adjust && s.drag.is_none() && s.edit.is_none() {
         let (lx, ly) = s.to_logical_pt(x, y);
@@ -1575,15 +1652,18 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
         } else {
             s.toolbar.as_ref().and_then(|tb| render::hit_toolbar(tb, lx, ly))
         };
-        if style_hit != s.style_hover
+        let changed = style_hit != s.style_hover
             || prop_idx != s.prop_hover
             || prop_inside != s.prop_inside
-            || btn_idx != s.hover_btn
-        {
+            || btn_idx != s.hover_btn;
+        if changed {
             s.style_hover = style_hit;
             s.prop_hover = prop_idx;
             s.prop_inside = prop_inside;
             s.hover_btn = btn_idx;
+        }
+        // With guides on (Alt / always) the loupe follows every mouse move.
+        if changed || s.guides_active() {
             redraw(s);
         }
         return;
@@ -1593,8 +1673,11 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
     // drag is in progress.
     if s.stage == Stage::Select && s.drag.is_none() && s.edit.is_none() {
         let hover = crate::window_pick::window_at(x + s.ox, y + s.oy, s.ox, s.oy, s.sw, s.sh);
+        let follow = s.guides_active();
         if hover != s.hover_rect {
             s.hover_rect = hover;
+            redraw(s);
+        } else if follow {
             redraw(s);
         }
         return;
@@ -1608,9 +1691,15 @@ fn on_mouse_move(s: &mut Session, x: i32, y: i32) {
             let (px, py) = clamp_pt(x, y, s.sw, s.sh);
             s.sel = Some(IRect::from_points(start.0, start.1, px, py));
             // Moving beyond a small tolerance means free drag-selection.
-            let move_tol = (4.0 * s.ui_scale).round() as i32;
+            let move_tol = ((4.0 * s.ui_scale).round() as i32).max(6);
             if (px - start.0).abs() > move_tol || (py - start.1).abs() > move_tol {
                 s.press_window = None;
+                if s.expand_from.take().is_some() {
+                    // Confirmed drag outside: discard the old selection's marks.
+                    s.store.clear();
+                    s.current = None;
+                    s.live_shapes = None;
+                }
             }
             s.drag = Some(Drag::NewSel { start });
             redraw(s);
@@ -1702,7 +1791,21 @@ fn on_lbutton_up(s: &mut Session, x: i32, y: i32) {
     let (px, py) = clamp_pt(x, y, s.sw, s.sh);
     match drag {
         Drag::NewSel { start } => {
-            if let Some(win) = s.press_window.take() {
+            if let Some(from) = s.expand_from.take() {
+                // Plain click outside the selection: grow it to include the
+                // clicked pixel (annotations are kept).
+                let x0 = from.x.min(px);
+                let y0 = from.y.min(py);
+                let x1 = from.right().max(px + 1).min(s.sw);
+                let y1 = from.bottom().max(py + 1).min(s.sh);
+                s.sel = Some(IRect::new(x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)));
+                s.stage = Stage::Adjust;
+                s.tool = Tool::Select;
+                s.hover_btn = None;
+                s.press_btn = None;
+                s.press_window = None;
+                s.anim_last = Instant::now();
+            } else if let Some(win) = s.press_window.take() {
                 // Click on a highlighted window: select the whole window.
                 s.begin_adjust(win);
             } else {
@@ -1890,11 +1993,232 @@ fn key_down(vk: u16) -> bool {
     unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
+/// RGB of a pixel in the frozen desktop image (`base`), clamped to bounds.
+fn base_rgb_at(pix: &Pixmap, x: i32, y: i32) -> [u8; 3] {
+    let w = pix.width() as i32;
+    let h = pix.height() as i32;
+    if w <= 0 || h <= 0 {
+        return [0, 0, 0];
+    }
+    let x = x.clamp(0, w - 1);
+    let y = y.clamp(0, h - 1);
+    let i = ((y * w + x) * 4) as usize;
+    let d = pix.data();
+    [d[i], d[i + 1], d[i + 2]]
+}
+
+/// Copy the colour under the magnifier cursor, then close the capture.
+fn copy_color_and_close(s: &mut Session) {
+    let text = s
+        .color_fmt
+        .format(base_rgb_at(&s.base, s.cursor.0, s.cursor.1));
+    let ok = crate::capture::copy_text_to_clipboard(&text);
+    crate::log(&format!("color copied {text} ok={ok}"));
+    s.want_close = true;
+}
+
+/// Alt+C: copy the screen coordinates under the cursor (overlay stays open).
+fn copy_cursor_coords(s: &Session) {
+    let text = format!("{}, {}", s.ox + s.cursor.0, s.oy + s.cursor.1);
+    let ok = crate::capture::copy_text_to_clipboard(&text);
+    crate::log(&format!("coords copied {text} ok={ok}"));
+}
+
+/// Move the magnifier cursor by one pixel (WASD); moves the real pointer too.
+fn nudge_cursor(s: &mut Session, dx: i32, dy: i32) {
+    let nx = (s.cursor.0 + dx).clamp(0, (s.sw - 1).max(0));
+    let ny = (s.cursor.1 + dy).clamp(0, (s.sh - 1).max(0));
+    if (nx, ny) == s.cursor {
+        return;
+    }
+    s.cursor = (nx, ny);
+    unsafe {
+        SetCursorPos(s.ox + nx, s.oy + ny);
+    }
+    redraw(s);
+}
+
+/// Arrow keys: move the selection and its annotations (1px, or 10px with Shift).
+fn nudge_selection(s: &mut Session, dx: i32, dy: i32) {
+    let Some(sel) = s.sel else {
+        return;
+    };
+    let bounds = IRect::new(0, 0, s.sw, s.sh);
+    let next = move_rect_clamped(&sel, dx, dy, &bounds);
+    let (mx, my) = (next.x - sel.x, next.y - sel.y);
+    if mx == 0 && my == 0 {
+        return;
+    }
+    s.sel = Some(next);
+    if !s.store.shapes().is_empty() {
+        let moved: Vec<Shape> = s
+            .store
+            .shapes()
+            .iter()
+            .map(|sh| sh.transform(0.0, 0.0, 1.0, 1.0, mx as f32, my as f32))
+            .collect();
+        s.store.replace_all(moved);
+    }
+    redraw(s);
+}
+
+/// Ctrl+A: select the monitor under the cursor; pressed again selects all screens.
+fn select_monitor_or_all(s: &mut Session) {
+    if s.edit.is_some() || s.drag.is_some() {
+        return;
+    }
+    let (sx, sy) = (s.ox + s.cursor.0, s.oy + s.cursor.1);
+    let mon = crate::window_pick::monitor_rect_at(sx, sy)
+        .map(|m| {
+            let x0 = (m.x - s.ox).clamp(0, s.sw);
+            let y0 = (m.y - s.oy).clamp(0, s.sh);
+            let x1 = (m.x + m.w - s.ox).clamp(0, s.sw);
+            let y1 = (m.y + m.h - s.oy).clamp(0, s.sh);
+            IRect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+        })
+        .filter(|r| r.w >= 16 && r.h >= 16);
+    let all = IRect::new(0, 0, s.sw, s.sh);
+    let target = match mon {
+        Some(m) if s.sel != Some(m) => m,
+        Some(_) => all,
+        None => all,
+    };
+    match s.stage {
+        Stage::Select => {
+            s.hover_rect = None;
+            s.begin_adjust(target);
+            if !s.want_close {
+                redraw(s);
+            }
+        }
+        Stage::Adjust => {
+            s.sel = Some(target);
+            s.press_window = None;
+            s.expand_from = None;
+            redraw(s);
+        }
+    }
+}
+
+/// Shift+1..0 tool shortcuts (PixPin-style keyboard-first tool switching).
+fn tool_for_digit(vk: u16) -> Option<Tool> {
+    match vk {
+        0x31 => Some(Tool::Rect),
+        0x32 => Some(Tool::Ellipse),
+        0x33 => Some(Tool::Line),
+        0x34 => Some(Tool::Arrow),
+        0x35 => Some(Tool::Pen),
+        0x36 => Some(Tool::Highlight),
+        0x37 => Some(Tool::Mosaic),
+        0x38 => Some(Tool::Text),
+        0x39 => Some(Tool::Number),
+        0x30 => Some(Tool::Eraser),
+        _ => None,
+    }
+}
+
+fn pick_tool_shortcut(s: &mut Session, tool: Tool) {
+    if s.tool == tool {
+        return;
+    }
+    let idx = s
+        .toolbar
+        .as_ref()
+        .and_then(|tb| tb.buttons.iter().position(|b| b.action == BtnAction::Tool(tool)));
+    let Some(idx) = idx else {
+        return;
+    };
+    click_button(s, idx);
+    // Keyboard selection should not leave a fake hover on the button.
+    s.hover_btn = None;
+    if let Some(a) = s.hover_amt.get_mut(idx) {
+        *a = 0.0;
+    }
+    redraw(s);
+}
+
+/// Mouse wheel over the selection: grow / shrink it around its centre.
+fn wheel_adjust_selection(s: &mut Session, x: i32, y: i32, delta: i32) {
+    if s.stage != Stage::Adjust || s.drag.is_some() || s.edit.is_some() {
+        return;
+    }
+    let Some(sel) = s.sel else {
+        return;
+    };
+    if !sel.contains(x, y) {
+        return;
+    }
+    let steps = delta / 120;
+    if steps == 0 {
+        return;
+    }
+    let step = ((10.0 * s.ui_scale).round().max(1.0) as i32) * steps;
+    let x0 = (sel.x - step).clamp(0, s.sw);
+    let y0 = (sel.y - step).clamp(0, s.sh);
+    let x1 = (sel.right() + step).clamp(0, s.sw);
+    let y1 = (sel.bottom() + step).clamp(0, s.sh);
+    let min_side = (16.0 * s.ui_scale).round().max(8.0) as i32;
+    if x1 - x0 < min_side || y1 - y0 < min_side {
+        return;
+    }
+    s.sel = Some(IRect::new(x0, y0, x1 - x0, y1 - y0));
+    redraw(s);
+}
+
 fn on_key_down(s: &mut Session, vk: u32) {
     if s.edit.is_some() {
         return;
     }
     let vk = vk as u16;
+    let ctrl = key_down(VK_CONTROL) && !s.alt_held();
+    let shift = key_down(VK_SHIFT);
+    let alt = s.alt_held();
+    let magnifier = s.guides_active();
+
+    // Alt itself toggles the guides / magnifier (when mode is "alt").
+    if matches!(vk, VK_MENU | VK_LMENU | VK_RMENU) {
+        if !s.alt_down {
+            s.alt_down = true;
+            if s.guides_active() {
+                redraw(s);
+            }
+        }
+        return;
+    }
+
+    // Magnifier / colour-picker keys while it is visible.
+    if magnifier && !ctrl {
+        match vk {
+            VK_SHIFT => {
+                s.color_fmt = s.color_fmt.next();
+                redraw(s);
+                return;
+            }
+            0x43 => {
+                if alt {
+                    // Alt+C: copy the cursor coordinates.
+                    copy_cursor_coords(s);
+                } else {
+                    // C: copy the colour value and close the capture.
+                    copy_color_and_close(s);
+                }
+                return;
+            }
+            0x57 | 0x41 | 0x53 | 0x44 => {
+                // W / A / S / D: move the sampled pixel by 1px.
+                let (dx, dy) = match vk {
+                    0x57 => (0, -1),
+                    0x53 => (0, 1),
+                    0x41 => (-1, 0),
+                    _ => (1, 0),
+                };
+                nudge_cursor(s, dx, dy);
+                return;
+            }
+            _ => {}
+        }
+    }
+
     if vk == VK_ESCAPE {
         if s.prop_open {
             s.close_prop();
@@ -1907,9 +2231,9 @@ fn on_key_down(s: &mut Session, vk: u32) {
             s.want_close = true;
         }
     } else if vk == 0x5A {
-        // Z / Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y
-        if key_down(VK_CONTROL) {
-            if key_down(VK_SHIFT) {
+        // Ctrl+Z / Ctrl+Shift+Z
+        if ctrl {
+            if shift {
                 if s.store.redo() {
                     redraw(s);
                 }
@@ -1918,14 +2242,82 @@ fn on_key_down(s: &mut Session, vk: u32) {
             }
         }
     } else if vk == 0x59 {
-        if key_down(VK_CONTROL) && s.store.redo() {
+        // Ctrl+Y
+        if ctrl && s.store.redo() {
             redraw(s);
         }
     } else if vk == 0x43 {
-        // Ctrl+C
-        if key_down(VK_CONTROL) && finish(s, false) {
+        // Ctrl+C: copy + finish
+        if ctrl && finish(s, false) {
             s.want_close = true;
         }
+    } else if vk == 0x53 && ctrl {
+        // Ctrl+S: save + finish
+        if finish(s, false) {
+            s.want_close = true;
+        }
+    } else if vk == 0x54 && ctrl {
+        // Ctrl+T: pin the result to the screen
+        if finish(s, true) {
+            s.want_close = true;
+        }
+    } else if vk == 0x41 && ctrl {
+        // Ctrl+A: current monitor; pressed again selects all monitors.
+        select_monitor_or_all(s);
+    } else if matches!(vk, 0x25 | 0x26 | 0x27 | 0x28) && !ctrl && !alt {
+        // Arrow keys nudge the selection: 1px, or 10px with Shift.
+        if s.stage == Stage::Adjust && s.drag.is_none() && s.sel.is_some() {
+            let step = if shift { 10 } else { 1 };
+            let (dx, dy) = match vk {
+                0x25 => (-step, 0),
+                0x26 => (0, -step),
+                0x27 => (step, 0),
+                _ => (0, step),
+            };
+            nudge_selection(s, dx, dy);
+        }
+    } else if (0x30..=0x39).contains(&vk) && shift && !ctrl && !alt {
+        // Shift+1..0: switch annotation tools.
+        if s.stage == Stage::Adjust && s.drag.is_none() {
+            if let Some(t) = tool_for_digit(vk) {
+                pick_tool_shortcut(s, t);
+            }
+        }
+    }
+}
+
+fn on_sys_key_down(s: &mut Session, vk: u32) {
+    if s.edit.is_some() {
+        return;
+    }
+    let vk = vk as u16;
+    if matches!(vk, VK_MENU | VK_LMENU | VK_RMENU) {
+        if !s.alt_down {
+            s.alt_down = true;
+            if s.guides_active() {
+                redraw(s);
+            }
+        }
+        return;
+    }
+    if !s.guides_active() {
+        return;
+    }
+    match vk {
+        0x43 => {
+            // Alt+C: copy the screen coordinates under the cursor.
+            copy_cursor_coords(s);
+        }
+        0x57 | 0x41 | 0x53 | 0x44 => {
+            let (dx, dy) = match vk {
+                0x57 => (0, -1),
+                0x53 => (0, 1),
+                0x41 => (-1, 0),
+                _ => (1, 0),
+            };
+            nudge_cursor(s, dx, dy);
+        }
+        _ => {}
     }
 }
 
@@ -2005,7 +2397,58 @@ unsafe extern "system" fn overlay_wndproc(
                 handled = Some(0);
             }
             WM_KEYDOWN => {
-                on_key_down(s, wparam as u32);
+                let mut vk = wparam as u32;
+                // A Chinese IME may turn Shift+digit shortcuts into VK_PROCESSKEY;
+                // recover the real virtual key so tool shortcuts still work.
+                if vk == 0xE5 {
+                    let real = ImmGetVirtualKey(hwnd);
+                    if real != 0 && real != 0xE5 {
+                        vk = real;
+                    } else {
+                        // Injection / some IMEs: recover the key from the scan
+                        // code in lparam (MAPVK_VSC_TO_VK_EX = 3).
+                        let scan = ((lparam >> 16) & 0xFF) as u32;
+                        if scan != 0 {
+                            let mapped = MapVirtualKeyW(scan, 3);
+                            if mapped != 0 {
+                                vk = mapped;
+                            }
+                        }
+                    }
+                }
+                on_key_down(s, vk);
+                handled = Some(0);
+            }
+            WM_SYSKEYDOWN => {
+                on_sys_key_down(s, wparam as u32);
+                handled = Some(0);
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                let vk = wparam as u16;
+                if matches!(vk, VK_MENU | VK_LMENU | VK_RMENU) && s.alt_down {
+                    s.alt_down = false;
+                    if s.prev_guides_on {
+                        redraw(s);
+                    }
+                }
+                handled = Some(0);
+            }
+            WM_SYSCHAR => handled = Some(0),
+            WM_KILLFOCUS => {
+                if s.alt_down {
+                    s.alt_down = false;
+                    if s.prev_guides_on {
+                        redraw(s);
+                    }
+                }
+                handled = Some(0);
+            }
+            WM_MOUSEWHEEL => {
+                let (x, y) = cursor_pos(lparam);
+                let delta = (((wparam >> 16) & 0xFFFF) as i16) as i32;
+                if delta != 0 {
+                    wheel_adjust_selection(s, x - s.ox, y - s.oy, delta);
+                }
                 handled = Some(0);
             }
             WM_COMMAND => {
